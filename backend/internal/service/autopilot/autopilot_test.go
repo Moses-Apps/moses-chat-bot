@@ -22,7 +22,6 @@ import (
 
 	"moses-chat-bot/backend/internal/db"
 	"moses-chat-bot/backend/internal/mosesclient"
-	"moses-chat-bot/backend/internal/provider"
 	"moses-chat-bot/backend/internal/service/crypto"
 )
 
@@ -33,12 +32,9 @@ import (
 type fakeStore struct {
 	mu sync.Mutex
 
-	links     map[uuid.UUID]*db.ChatRelayLink             // by link.ID
-	chatState map[string]*db.ProviderChatState            // key = linkID|providerChatID
-	deactivated map[uuid.UUID]string                      // linkID -> reason
-
-	listErr        error
-	getLinkErr     error
+	links       map[uuid.UUID]*db.ChatRelayLink  // by link.ID
+	chatState   map[string]*db.ProviderChatState // key = linkID|providerChatID
+	deactivated map[uuid.UUID]string             // linkID -> reason
 }
 
 func newFakeStore() *fakeStore {
@@ -56,36 +52,16 @@ func (f *fakeStore) seedLink(link *db.ChatRelayLink) {
 	f.links[link.ID] = &cp
 }
 
-func (f *fakeStore) UpdateAutopilot(_ context.Context, linkID uuid.UUID, providerChatID string, sessionID *uuid.UUID, enabled bool) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	k := linkID.String() + "|" + providerChatID
-	row, ok := f.chatState[k]
-	if !ok {
-		return fmt.Errorf("UpdateAutopilot: row not found for %s", k)
-	}
-	row.AutopilotEnabled = enabled
-	if sessionID == nil {
-		row.AutopilotSessionID = nil
-	} else {
-		v := *sessionID
-		row.AutopilotSessionID = &v
-	}
-	row.UpdatedAt = time.Now()
-	return nil
+func key(linkID uuid.UUID, providerChatID string) string {
+	return linkID.String() + "|" + providerChatID
 }
 
 func (f *fakeStore) GetOrCreate(_ context.Context, linkID uuid.UUID, providerChatID string) (*db.ProviderChatState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	k := linkID.String() + "|" + providerChatID
+	k := key(linkID, providerChatID)
 	if s, ok := f.chatState[k]; ok {
-		cp := *s
-		if s.AutopilotSessionID != nil {
-			v := *s.AutopilotSessionID
-			cp.AutopilotSessionID = &v
-		}
-		return &cp, nil
+		return cloneState(s), nil
 	}
 	s := &db.ProviderChatState{
 		ID:             uuid.New(),
@@ -95,41 +71,33 @@ func (f *fakeStore) GetOrCreate(_ context.Context, linkID uuid.UUID, providerCha
 		UpdatedAt:      time.Now(),
 	}
 	f.chatState[k] = s
-	cp := *s
-	return &cp, nil
+	return cloneState(s), nil
 }
 
-func (f *fakeStore) ListWithActiveAutopilot(_ context.Context) ([]db.ProviderChatState, error) {
+func (f *fakeStore) UpdateConversationID(_ context.Context, linkID uuid.UUID, providerChatID string, conversationID uuid.UUID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.listErr != nil {
-		return nil, f.listErr
-	}
-	out := make([]db.ProviderChatState, 0, len(f.chatState))
-	for _, s := range f.chatState {
-		if s.AutopilotSessionID == nil {
-			continue
-		}
-		cp := *s
-		v := *s.AutopilotSessionID
-		cp.AutopilotSessionID = &v
-		out = append(out, cp)
-	}
-	return out, nil
-}
-
-func (f *fakeStore) GetLinkByIDAnyTenant(_ context.Context, id uuid.UUID) (*db.ChatRelayLink, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.getLinkErr != nil {
-		return nil, f.getLinkErr
-	}
-	link, ok := f.links[id]
+	row, ok := f.chatState[key(linkID, providerChatID)]
 	if !ok {
-		return nil, fmt.Errorf("link not found: %w", errNotFound{})
+		return fmt.Errorf("UpdateConversationID: row not found")
 	}
-	cp := *link
-	return &cp, nil
+	v := conversationID
+	row.MosesConversationID = &v
+	row.UpdatedAt = time.Now()
+	return nil
+}
+
+func (f *fakeStore) SetAutopilotEnabled(_ context.Context, linkID uuid.UUID, providerChatID string, enabled bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	row, ok := f.chatState[key(linkID, providerChatID)]
+	if !ok {
+		return fmt.Errorf("SetAutopilotEnabled: row not found")
+	}
+	row.AutopilotEnabled = enabled
+	row.AutopilotSessionID = nil
+	row.UpdatedAt = time.Now()
+	return nil
 }
 
 func (f *fakeStore) DeactivateLink(_ context.Context, _ uuid.UUID, id uuid.UUID, reason string) error {
@@ -149,112 +117,86 @@ func (f *fakeStore) deactivationReason(id uuid.UUID) (string, bool) {
 	return r, ok
 }
 
-// errNotFound mimics pgx.ErrNoRows enough for db.IsNoRows to NOT match it —
-// that's fine, the sweeper handles non-pgx errors via the warn-and-skip
-// branch. For the "link hard-deleted" test path we exercise the IsNoRows
-// branch separately by returning the real pgx.ErrNoRows.
-type errNotFound struct{}
+func (f *fakeStore) getState(linkID uuid.UUID, providerChatID string) *db.ProviderChatState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.chatState[key(linkID, providerChatID)]; ok {
+		return cloneState(s)
+	}
+	return nil
+}
 
-func (errNotFound) Error() string { return "link not found" }
+func cloneState(s *db.ProviderChatState) *db.ProviderChatState {
+	cp := *s
+	if s.MosesConversationID != nil {
+		v := *s.MosesConversationID
+		cp.MosesConversationID = &v
+	}
+	if s.AutopilotSessionID != nil {
+		v := *s.AutopilotSessionID
+		cp.AutopilotSessionID = &v
+	}
+	return &cp
+}
 
 // ---------------------------------------------------------------------
 // Fake mosesclient
 // ---------------------------------------------------------------------
 
-// fakeMosesClient is the simplest test double: a struct of fields the
-// test sets to drive each call's behaviour. One instance is shared
-// between Start/Stop/Status because each test only exercises one path.
 type fakeMosesClient struct {
 	mu sync.Mutex
 
-	// Pre-flight behaviour for /autonomous/active.
-	activeSession *mosesclient.AutonomousSession
-	activeErr     error
+	// CreateConversation
+	createConv   *mosesclient.Conversation
+	createErr    error
+	createCalls  atomic.Int32
 
-	// /autonomous/start
-	startSession *mosesclient.AutonomousSession
-	startErr     error
+	// SetConversationAutopilot
+	setErr     error
+	setReturns bool // value returned (defaults to the requested value)
+	setCalls   atomic.Int32
+	lastSetVal bool
 
-	// /autonomous/:id
-	getSession *mosesclient.AutonomousSession
+	// GetConversationAutopilot
+	getEnabled bool
 	getErr     error
-
-	// /autonomous/:id/stop
-	stopErr error
-
-	// Call counters
-	startCalls       atomic.Int32
-	stopCalls        atomic.Int32
-	getCalls         atomic.Int32
-	getActiveCalls   atomic.Int32
+	getCalls   atomic.Int32
 
 	lastBearer string
 }
 
-func (f *fakeMosesClient) StartAutonomous(_ context.Context, _ mosesclient.AutonomousStartOpts) (*mosesclient.AutonomousSession, error) {
-	f.startCalls.Add(1)
+func (f *fakeMosesClient) CreateConversation(_ context.Context, _ mosesclient.CreateConversationOpts) (*mosesclient.Conversation, error) {
+	f.createCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.startErr != nil {
-		return nil, f.startErr
+	if f.createErr != nil {
+		return nil, f.createErr
 	}
-	return f.startSession, nil
+	if f.createConv != nil {
+		return f.createConv, nil
+	}
+	return &mosesclient.Conversation{ID: uuid.New(), CreatedAt: time.Now()}, nil
 }
 
-func (f *fakeMosesClient) StopAutonomous(_ context.Context, _ uuid.UUID) error {
-	f.stopCalls.Add(1)
+func (f *fakeMosesClient) SetConversationAutopilot(_ context.Context, _ uuid.UUID, enabled bool) (bool, error) {
+	f.setCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.stopErr
+	f.lastSetVal = enabled
+	if f.setErr != nil {
+		return false, f.setErr
+	}
+	return enabled, nil
 }
 
-func (f *fakeMosesClient) GetAutonomous(_ context.Context, _ uuid.UUID) (*mosesclient.AutonomousSession, error) {
+func (f *fakeMosesClient) GetConversationAutopilot(_ context.Context, _ uuid.UUID) (bool, error) {
 	f.getCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.getErr != nil {
-		return nil, f.getErr
+		return false, f.getErr
 	}
-	return f.getSession, nil
-}
-
-func (f *fakeMosesClient) GetActiveAutonomous(_ context.Context) (*mosesclient.AutonomousSession, error) {
-	f.getActiveCalls.Add(1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.activeErr != nil {
-		return nil, f.activeErr
-	}
-	return f.activeSession, nil
-}
-
-// ---------------------------------------------------------------------
-// Fake sender
-// ---------------------------------------------------------------------
-
-type sentDM struct {
-	LinkID uuid.UUID
-	Text   string
-}
-
-type fakeSender struct {
-	mu   sync.Mutex
-	sent []sentDM
-}
-
-func (f *fakeSender) SendToLink(_ context.Context, link *db.ChatRelayLink, msg provider.OutboundMessage, _ *uuid.UUID) (uuid.UUID, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.sent = append(f.sent, sentDM{LinkID: link.ID, Text: msg.Text})
-	return uuid.New(), nil
-}
-
-func (f *fakeSender) snapshot() []sentDM {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]sentDM, len(f.sent))
-	copy(out, f.sent)
-	return out
+	return f.getEnabled, nil
 }
 
 // ---------------------------------------------------------------------
@@ -264,7 +206,6 @@ func (f *fakeSender) snapshot() []sentDM {
 type fixture struct {
 	store    *fakeStore
 	envelope *crypto.Envelope
-	sender   *fakeSender
 	moses    *fakeMosesClient
 	svc      *Service
 	link     *db.ChatRelayLink
@@ -293,14 +234,12 @@ func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	store := newFakeStore()
 	env := newEnvelope(t)
-	sender := &fakeSender{}
 	moses := &fakeMosesClient{}
 
 	tenantID := uuid.New()
 	mosesUserID := uuid.New()
 	linkID := uuid.New()
 
-	// Encrypt a bearer under the link's tenant so decrypt round-trips.
 	ct, keyID, err := env.Encrypt(tenantID, []byte("bearer-"+linkID.String()))
 	require.NoError(t, err)
 
@@ -322,40 +261,38 @@ func newFixture(t *testing.T) *fixture {
 		moses.lastBearer = bearer
 		moses.mu.Unlock()
 		return moses
-	}, env, sender, logger)
+	}, env, logger)
 
 	return &fixture{
 		store:    store,
 		envelope: env,
-		sender:   sender,
 		moses:    moses,
 		svc:      svc,
 		link:     link,
 	}
 }
 
-// seedState ensures a chat-state row exists for the fixture link with
-// the given session id. Returns the row.
-func (fx *fixture) seedState(t *testing.T, providerChatID string, sessionID *uuid.UUID) {
+// seedConversation binds a conversation id to the chat-state row so a test
+// can exercise the "conversation already exists" path.
+func (fx *fixture) seedConversation(t *testing.T, providerChatID string, convID uuid.UUID, enabled bool) {
 	t.Helper()
 	ctx := context.Background()
 	_, err := fx.store.GetOrCreate(ctx, fx.link.ID, providerChatID)
 	require.NoError(t, err)
-	require.NoError(t, fx.store.UpdateAutopilot(ctx, fx.link.ID, providerChatID, sessionID, sessionID != nil))
+	require.NoError(t, fx.store.UpdateConversationID(ctx, fx.link.ID, providerChatID, convID))
+	require.NoError(t, fx.store.SetAutopilotEnabled(ctx, fx.link.ID, providerChatID, enabled))
 }
 
-// apiErr builds a *mosesclient.APIError equivalent to what the real
-// client returns from a 4xx/5xx response.
+// apiErr builds a *mosesclient.APIError equivalent to what the real client
+// returns from a 4xx/5xx response, so errors.Is(err, ErrUnauthorized) etc.
+// stay honest.
 func apiErr(status int) error {
-	// Use the real classifier indirectly: hit a httptest server that
-	// returns the desired status and let the client construct the error.
-	// That keeps us honest about errors.Is(err, ErrUnauthorized) etc.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
 	}))
 	defer srv.Close()
 	c := mosesclient.NewClient(srv.URL, mosesclient.BearerAuth{Token: "tok"})
-	_, err := c.GetAutonomous(context.Background(), uuid.New())
+	_, err := c.GetConversationAutopilot(context.Background(), uuid.New())
 	if err == nil {
 		return errors.New("expected APIError but got nil")
 	}
@@ -366,121 +303,115 @@ func apiErr(status int) error {
 // Start tests
 // ---------------------------------------------------------------------
 
-func TestStart_NoExisting_Succeeds_PersistsSession(t *testing.T) {
+func TestStart_NoConversation_CreatesOne_EnablesFlag(t *testing.T) {
 	fx := newFixture(t)
-	newID := uuid.New()
-	fx.moses.startSession = &mosesclient.AutonomousSession{
-		ID:        newID,
-		TenantID:  fx.link.TenantID,
-		StartedBy: fx.link.MosesUserID,
-		Mode:      "freeform",
-		Status:    "active",
-	}
+	convID := uuid.New()
+	fx.moses.createConv = &mosesclient.Conversation{ID: convID, CreatedAt: time.Now()}
 
 	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Contains(t, reply, "Autopilot started")
-	assert.Contains(t, reply, newID.String()[:8])
+	assert.Contains(t, reply, "Autopilot is ON")
+	assert.NotContains(t, reply, "session", "no autonomous session in the decoupled model")
 
-	// State persisted.
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
-	require.NoError(t, err)
-	require.NotNil(t, state.AutopilotSessionID)
-	assert.Equal(t, newID, *state.AutopilotSessionID)
+	// A conversation was created and bound, the flag was set, and the local
+	// mirror reflects it.
+	assert.Equal(t, int32(1), fx.moses.createCalls.Load())
+	assert.Equal(t, int32(1), fx.moses.setCalls.Load())
+	assert.True(t, fx.moses.lastSetVal, "Start must enable, not disable")
+
+	state := fx.store.getState(fx.link.ID, "chat-1")
+	require.NotNil(t, state)
+	require.NotNil(t, state.MosesConversationID)
+	assert.Equal(t, convID, *state.MosesConversationID)
 	assert.True(t, state.AutopilotEnabled)
-
-	// Pre-flight + start were called.
-	assert.Equal(t, int32(1), fx.moses.getActiveCalls.Load())
-	assert.Equal(t, int32(1), fx.moses.startCalls.Load())
+	assert.Nil(t, state.AutopilotSessionID, "the session column is retired")
 }
 
-func TestStart_ExistingOwnedByUser_ReturnsAlreadyRunning_NoNewSession(t *testing.T) {
+func TestStart_ExistingConversation_ReusesIt_NoCreate(t *testing.T) {
 	fx := newFixture(t)
-	existingID := uuid.New()
-	fx.moses.activeSession = &mosesclient.AutonomousSession{
-		ID:        existingID,
-		TenantID:  fx.link.TenantID,
-		StartedBy: fx.link.MosesUserID, // same user
-		Status:    "active",
-	}
+	convID := uuid.New()
+	fx.seedConversation(t, "chat-1", convID, false)
 
 	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Contains(t, reply, "already running")
-	assert.Contains(t, reply, existingID.String()[:8])
+	assert.Contains(t, reply, "Autopilot is ON")
 
-	// State persisted to existing.
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
-	require.NoError(t, err)
-	require.NotNil(t, state.AutopilotSessionID)
-	assert.Equal(t, existingID, *state.AutopilotSessionID)
+	assert.Equal(t, int32(0), fx.moses.createCalls.Load(), "must reuse the bound conversation")
+	assert.Equal(t, int32(1), fx.moses.setCalls.Load())
 
-	// No start call.
-	assert.Equal(t, int32(0), fx.moses.startCalls.Load())
+	state := fx.store.getState(fx.link.ID, "chat-1")
+	require.NotNil(t, state)
+	assert.Equal(t, convID, *state.MosesConversationID)
+	assert.True(t, state.AutopilotEnabled)
 }
 
-func TestStart_ExistingOwnedByOtherUser_RefusesWithFriendlyMessage(t *testing.T) {
+func TestStart_PermissionDenied_403_SurfacesFriendly_NoPersist(t *testing.T) {
 	fx := newFixture(t)
-	fx.moses.activeSession = &mosesclient.AutonomousSession{
-		ID:        uuid.New(),
-		TenantID:  fx.link.TenantID,
-		StartedBy: uuid.New(), // different user
-		Status:    "active",
-	}
+	fx.seedConversation(t, "chat-1", uuid.New(), false)
+	fx.moses.setErr = apiErr(http.StatusForbidden)
+
+	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
+	require.NoError(t, err, "a 403 collapses to a friendly reply, not an error return")
+	assert.Contains(t, reply, "permission")
+
+	state := fx.store.getState(fx.link.ID, "chat-1")
+	require.NotNil(t, state)
+	assert.False(t, state.AutopilotEnabled, "flag must not be mirrored on when the platform refused")
+}
+
+func TestStart_Revoked_401_DeactivatesLink(t *testing.T) {
+	fx := newFixture(t)
+	fx.seedConversation(t, "chat-1", uuid.New(), false)
+	fx.moses.setErr = apiErr(http.StatusUnauthorized)
 
 	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Contains(t, reply, "another user")
-	assert.Contains(t, reply, "/autopilot stop")
+	assert.Contains(t, reply, "revoked")
 
-	// State NOT persisted.
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
-	require.NoError(t, err)
-	assert.Nil(t, state.AutopilotSessionID)
-
-	// No start call.
-	assert.Equal(t, int32(0), fx.moses.startCalls.Load())
-}
-
-func TestStart_PermissionDenied_403_FromBackend_SurfacesFriendly(t *testing.T) {
-	fx := newFixture(t)
-	fx.moses.startErr = apiErr(http.StatusForbidden)
-
-	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
-	require.NoError(t, err, "Start collapses a 403 into a friendly reply, not an error return")
-	assert.Contains(t, reply, "CREATE AUTONOMOUS_SESSIONS")
-
-	// State not persisted.
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
-	require.NoError(t, err)
-	assert.Nil(t, state.AutopilotSessionID)
+	reason, ok := fx.store.deactivationReason(fx.link.ID)
+	require.True(t, ok)
+	assert.Equal(t, "platform_401", reason)
 }
 
 // ---------------------------------------------------------------------
 // Stop tests
 // ---------------------------------------------------------------------
 
-func TestStop_NoSession_FriendlyNoOp(t *testing.T) {
+func TestStop_NoConversation_FriendlyNoOp(t *testing.T) {
 	fx := newFixture(t)
 	reply, err := fx.svc.Stop(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Equal(t, "No autopilot active.", reply)
-	assert.Equal(t, int32(0), fx.moses.stopCalls.Load())
+	assert.Contains(t, reply, "already off")
+	assert.Equal(t, int32(0), fx.moses.setCalls.Load(), "no platform call when nothing is bound")
 }
 
-func TestStop_HappyPath_CallsStopAndClearsState(t *testing.T) {
+func TestStop_HappyPath_DisablesFlag(t *testing.T) {
 	fx := newFixture(t)
-	sessionID := uuid.New()
-	fx.seedState(t, "chat-1", &sessionID)
+	convID := uuid.New()
+	fx.seedConversation(t, "chat-1", convID, true)
 
 	reply, err := fx.svc.Stop(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Contains(t, reply, "stopped")
-	assert.Equal(t, int32(1), fx.moses.stopCalls.Load())
+	assert.Contains(t, reply, "Autopilot is OFF")
+	assert.Equal(t, int32(1), fx.moses.setCalls.Load())
+	assert.False(t, fx.moses.lastSetVal, "Stop must disable")
 
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
+	state := fx.store.getState(fx.link.ID, "chat-1")
+	require.NotNil(t, state)
+	assert.False(t, state.AutopilotEnabled)
+}
+
+func TestStop_Backend404_ClearsLocalMirror(t *testing.T) {
+	fx := newFixture(t)
+	fx.seedConversation(t, "chat-1", uuid.New(), true)
+	fx.moses.setErr = apiErr(http.StatusNotFound)
+
+	reply, err := fx.svc.Stop(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Nil(t, state.AutopilotSessionID)
+	assert.Contains(t, reply, "off")
+
+	state := fx.store.getState(fx.link.ID, "chat-1")
+	require.NotNil(t, state)
 	assert.False(t, state.AutopilotEnabled)
 }
 
@@ -488,199 +419,74 @@ func TestStop_HappyPath_CallsStopAndClearsState(t *testing.T) {
 // Status tests
 // ---------------------------------------------------------------------
 
-func TestStatus_NoSession_FriendlyMessage(t *testing.T) {
+func TestStatus_NoConversation_ReportsOff(t *testing.T) {
 	fx := newFixture(t)
 	reply, err := fx.svc.Status(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Equal(t, "No autopilot active.", reply)
+	assert.Contains(t, reply, "off")
 	assert.Equal(t, int32(0), fx.moses.getCalls.Load())
 }
 
-func TestStatus_RunningSession_FormatsMessage_WithCounters(t *testing.T) {
+func TestStatus_EnabledOnPlatform_ReportsOn(t *testing.T) {
 	fx := newFixture(t)
-	sessionID := uuid.New()
-	fx.seedState(t, "chat-1", &sessionID)
-
-	fx.moses.getSession = &mosesclient.AutonomousSession{
-		ID:                  sessionID,
-		Status:              "active",
-		Mode:                "freeform",
-		TicketsExecuted:     7,
-		TicketsSucceeded:    5,
-		TicketsFailed:       1,
-		TicketsSkipped:      1,
-		MaxConcurrentAgents: 3,
-		MaxRetriesPerTicket: 2,
-		SessionTimeoutHours: 24,
-		CreatedAt:           time.Now().Add(-time.Hour),
-	}
+	fx.seedConversation(t, "chat-1", uuid.New(), false)
+	fx.moses.getEnabled = true
 
 	reply, err := fx.svc.Status(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Contains(t, reply, "Status: active")
-	assert.Contains(t, reply, "7 done")
-	assert.Contains(t, reply, "5 ok")
-	assert.Contains(t, reply, "Concurrency: 3")
-	assert.Contains(t, reply, sessionID.String()[:8])
+	assert.Contains(t, reply, "Autopilot is ON")
+	assert.Equal(t, int32(1), fx.moses.getCalls.Load())
+
+	// Local mirror reconciled to the platform's authoritative value.
+	state := fx.store.getState(fx.link.ID, "chat-1")
+	require.NotNil(t, state)
+	assert.True(t, state.AutopilotEnabled)
 }
 
-func TestStatus_BackendReturns404_ClearsStaleSessionId(t *testing.T) {
+func TestStatus_DisabledOnPlatform_ReportsOff(t *testing.T) {
 	fx := newFixture(t)
-	sessionID := uuid.New()
-	fx.seedState(t, "chat-1", &sessionID)
+	fx.seedConversation(t, "chat-1", uuid.New(), true)
+	fx.moses.getEnabled = false
 
+	reply, err := fx.svc.Status(context.Background(), fx.link, "chat-1")
+	require.NoError(t, err)
+	assert.Contains(t, reply, "Autopilot is OFF")
+
+	state := fx.store.getState(fx.link.ID, "chat-1")
+	require.NotNil(t, state)
+	assert.False(t, state.AutopilotEnabled, "mirror reconciled down to the platform value")
+}
+
+func TestStatus_Backend404_ClearsAndReportsOff(t *testing.T) {
+	fx := newFixture(t)
+	fx.seedConversation(t, "chat-1", uuid.New(), true)
 	fx.moses.getErr = apiErr(http.StatusNotFound)
 
 	reply, err := fx.svc.Status(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Contains(t, reply, "no longer exists")
+	assert.Contains(t, reply, "off")
 
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
-	require.NoError(t, err)
-	assert.Nil(t, state.AutopilotSessionID, "stale session id should be cleared")
-}
-
-// ---------------------------------------------------------------------
-// Sweeper tests
-// ---------------------------------------------------------------------
-
-func TestSweeper_ClearsTerminalSession_DMsUser(t *testing.T) {
-	fx := newFixture(t)
-	sessionID := uuid.New()
-	fx.seedState(t, "chat-1", &sessionID)
-
-	summary := "Autopilot finished: 17 tickets completed in 3h12m"
-	fx.moses.getSession = &mosesclient.AutonomousSession{
-		ID:               sessionID,
-		Status:           "completed",
-		Summary:          &summary,
-		TicketsExecuted:  17,
-		TicketsSucceeded: 17,
-	}
-
-	require.NoError(t, fx.svc.SweepTerminalSessions(context.Background()))
-
-	// State cleared.
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
-	require.NoError(t, err)
-	assert.Nil(t, state.AutopilotSessionID)
+	state := fx.store.getState(fx.link.ID, "chat-1")
+	require.NotNil(t, state)
 	assert.False(t, state.AutopilotEnabled)
-
-	// DM sent with the persisted summary text.
-	sent := fx.sender.snapshot()
-	require.Len(t, sent, 1)
-	assert.Equal(t, summary, sent[0].Text)
-	assert.Equal(t, fx.link.ID, sent[0].LinkID)
 }
 
-func TestSweeper_TerminalSession_NoSummary_UsesCounters(t *testing.T) {
+func TestStatus_Revoked_401_DeactivatesLink(t *testing.T) {
 	fx := newFixture(t)
-	sessionID := uuid.New()
-	fx.seedState(t, "chat-1", &sessionID)
-
-	fx.moses.getSession = &mosesclient.AutonomousSession{
-		ID:               sessionID,
-		Status:           "failed",
-		TicketsExecuted:  3,
-		TicketsSucceeded: 1,
-		TicketsFailed:    2,
-	}
-
-	require.NoError(t, fx.svc.SweepTerminalSessions(context.Background()))
-
-	sent := fx.sender.snapshot()
-	require.Len(t, sent, 1)
-	assert.Contains(t, sent[0].Text, "failed")
-	assert.Contains(t, sent[0].Text, "3 tickets")
-}
-
-func TestSweeper_404_ClearsAndDMs(t *testing.T) {
-	fx := newFixture(t)
-	sessionID := uuid.New()
-	fx.seedState(t, "chat-1", &sessionID)
-
-	fx.moses.getErr = apiErr(http.StatusNotFound)
-
-	require.NoError(t, fx.svc.SweepTerminalSessions(context.Background()))
-
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
-	require.NoError(t, err)
-	assert.Nil(t, state.AutopilotSessionID)
-
-	sent := fx.sender.snapshot()
-	require.Len(t, sent, 1)
-	assert.Contains(t, sent[0].Text, "vanished")
-}
-
-func TestSweeper_401_DeactivatesLink(t *testing.T) {
-	fx := newFixture(t)
-	sessionID := uuid.New()
-	fx.seedState(t, "chat-1", &sessionID)
-
+	fx.seedConversation(t, "chat-1", uuid.New(), true)
 	fx.moses.getErr = apiErr(http.StatusUnauthorized)
 
-	require.NoError(t, fx.svc.SweepTerminalSessions(context.Background()))
+	reply, err := fx.svc.Status(context.Background(), fx.link, "chat-1")
+	require.NoError(t, err)
+	assert.Contains(t, reply, "revoked")
 
 	reason, ok := fx.store.deactivationReason(fx.link.ID)
-	require.True(t, ok, "link should be deactivated")
+	require.True(t, ok)
 	assert.Equal(t, "platform_401", reason)
-
-	sent := fx.sender.snapshot()
-	require.Len(t, sent, 1)
-	assert.Contains(t, sent[0].Text, "revoked")
-}
-
-func TestSweeper_RunningSession_NoOp(t *testing.T) {
-	fx := newFixture(t)
-	sessionID := uuid.New()
-	fx.seedState(t, "chat-1", &sessionID)
-
-	fx.moses.getSession = &mosesclient.AutonomousSession{
-		ID:     sessionID,
-		Status: "active",
-	}
-
-	require.NoError(t, fx.svc.SweepTerminalSessions(context.Background()))
-
-	state, err := fx.store.GetOrCreate(context.Background(), fx.link.ID, "chat-1")
-	require.NoError(t, err)
-	require.NotNil(t, state.AutopilotSessionID, "running sessions must not be cleared")
-	assert.Empty(t, fx.sender.snapshot())
-}
-
-func TestSweeper_ConcurrentRows_NoRace(t *testing.T) {
-	// Build a service with many rows pointing at the same fake client.
-	// SweepTerminalSessions is sequential per-row inside, but the test
-	// drives multiple sweeps concurrently under -race so the fake's
-	// shared state has to be guarded; the test asserts no race + no
-	// state corruption.
-	fx := newFixture(t)
-	for i := 0; i < 8; i++ {
-		sid := uuid.New()
-		fx.seedState(t, fmt.Sprintf("chat-%d", i), &sid)
-	}
-	fx.moses.getSession = &mosesclient.AutonomousSession{
-		Status: "active", // no-op path
-	}
-
-	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = fx.svc.SweepTerminalSessions(context.Background())
-		}()
-	}
-	wg.Wait()
-
-	// All 8 rows still active.
-	rows, err := fx.store.ListWithActiveAutopilot(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, rows, 8)
 }
 
 // Sanity check: compile-time wiring is sound.
 func TestNew_DefaultLogger(t *testing.T) {
-	svc := New(newFakeStore(), func(string) MosesClient { return &fakeMosesClient{} }, nil, &fakeSender{}, nil)
+	svc := New(newFakeStore(), func(string) MosesClient { return &fakeMosesClient{} }, nil, nil)
 	assert.NotNil(t, svc.Logger)
 }

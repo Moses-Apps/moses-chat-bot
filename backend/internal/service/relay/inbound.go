@@ -351,8 +351,6 @@ func (i *Inbound) dispatchCommand(
 			return true, i.replyText(ctx, link, "Usage: /autopilot start|stop|status")
 		}
 		if err != nil {
-			// Surface the error to the user; the sweeper retries on
-			// terminal-state observations so we don't need to here.
 			return true, i.replyText(ctx, link, "Autopilot error: "+err.Error())
 		}
 		return true, i.replyText(ctx, link, reply)
@@ -363,7 +361,7 @@ func (i *Inbound) dispatchCommand(
 		return false, nil
 
 	case "/status":
-		msg.Text = "Show me my Moses workspace status (active deployments, in-flight tickets, autopilot sessions)."
+		msg.Text = "Show me my Moses workspace status (active deployments, in-flight tickets, running agents)."
 		return false, nil
 	}
 	// Unknown / unparsed: let MM see it.

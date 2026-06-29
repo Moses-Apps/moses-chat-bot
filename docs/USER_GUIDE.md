@@ -80,10 +80,10 @@ turns, so MM has continuity. Use `/clear` to start fresh.
 | `/help` | List commands. |
 | `/use <tenant_slug>` | For multi-tenant users, switch active tenant. |
 | `/tickets` | Show your open tickets (calls MM with a structured prompt). |
-| `/status` | Show platform status and your active autopilot session, if any. |
-| `/autopilot start` | Start an autonomous session for your tenant. |
-| `/autopilot stop` | Halt your active autopilot session. |
-| `/autopilot status` | Show current autopilot session state. |
+| `/status` | Show platform status and whether autopilot is on for this chat. |
+| `/autopilot start` | Turn auto-approve ON for this chat's Moses conversation. |
+| `/autopilot stop` | Turn auto-approve OFF for this chat. |
+| `/autopilot status` | Show whether auto-approve is on for this chat. |
 | `/clear` | Start a fresh Moses conversation (new chat row). |
 | `/dnd <duration>` | Snooze outbound pushes for N hours (e.g. `/dnd 4h`). |
 
@@ -92,23 +92,23 @@ chat message.
 
 ## Autopilot from Telegram
 
-Autopilot picks the next ready ticket and works it autonomously. From Telegram:
+Autopilot means **auto-approve** for this chat: when it's on, Moses Manager
+acts on its own platform actions in this conversation without pausing to ask
+you for approval each time. It does **not** launch work by itself — you tell
+Moses Manager what to build, and it plans and runs the work from inside the
+conversation. Autopilot is scoped to **this chat's conversation only**; turning
+it on here doesn't affect anyone else or your other chats.
 
-- `/autopilot start` — Asks the platform to start a session. The platform
-  enforces a **per-tenant singleton**: if another user is already running
-  autopilot in your tenant, your start is **refused** with a clear message
-  ("Tenant already has an active autopilot session owned by another user; ask
-  them to stop it first."). If you're the existing owner, the bot returns the
-  current session info instead of starting a new one.
-- `/autopilot stop` — Halts your active session.
-- `/autopilot status` — Returns the session's state, started-at, and current
-  ticket. Same data as the dashboard's autopilot card.
+- `/autopilot start` — Turns auto-approve ON for this chat. After this, just
+  describe what you want and Moses Manager will plan it and launch the work.
+- `/autopilot stop` — Turns auto-approve OFF. Moses Manager goes back to asking
+  for your approval before acting.
+- `/autopilot status` — Tells you whether auto-approve is currently on for this
+  chat.
 
-  ![Autopilot status](../screenshots/autopilot-status.png)
-
-When a session reaches a terminal state (`completed`, `cancelled`, or `failed`),
-the bot's 60-second sweeper notices and DMs you a one-line summary. You don't
-need to leave the app open.
+You don't need to leave the app open or poll for anything: when work finishes,
+Moses Manager messages you here on its own (deploy succeeded, ticket done,
+approval needed).
 
 You need the platform's `CREATE AUTONOMOUS_SESSIONS` permission to use
 autopilot; the bot does not grant it.
@@ -166,15 +166,15 @@ ciphertext under an unavailable master version). Re-link from the web UI.
 Telegram doesn't let bots message you until you've initiated. Send `/start` to
 the bot, then try `/link <code>` again.
 
-**"No autopilot session"**
+**"Autopilot is off for this chat"**
 
-You ran `/autopilot stop` or `/autopilot status` without an active session.
-Start one with `/autopilot start` first.
+Auto-approve isn't on for this chat. Turn it on with `/autopilot start`, then
+tell Moses Manager what to build.
 
-**"Tenant already has an active autopilot session owned by another user"**
+**"You don't have permission to enable autopilot"**
 
-Another user in your tenant is running autopilot. Coordinate with them (they
-can `/autopilot stop`), or wait for their session to finish.
+Enabling autopilot needs the `USE AI` permission (the same one required to use
+Moses Manager in the browser). Ask a workspace admin to grant it.
 
 **Code expired**
 

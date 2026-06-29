@@ -129,3 +129,105 @@ func errIs(err, target error) bool {
 	}
 	return false
 }
+
+// TestSetConversationAutopilot verifies the PATCH request shape, the
+// {enabled} body, and that the persisted flag is read back from both the
+// snake_case and camelCase response shapes the platform may serialise.
+func TestSetConversationAutopilot(t *testing.T) {
+	convID := uuid.New()
+
+	t.Run("enable_snake_case_response", func(t *testing.T) {
+		var gotPath, gotMethod, gotAuth string
+		var gotBody []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			gotMethod = r.Method
+			gotAuth = r.Header.Get("Authorization")
+			gotBody, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"autopilot_enabled":true}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, BearerAuth{Token: "tok"})
+		enabled, err := c.SetConversationAutopilot(context.Background(), convID, true)
+		require.NoError(t, err)
+		assert.True(t, enabled)
+		assert.Equal(t, http.MethodPatch, gotMethod)
+		assert.Equal(t, "/api/v1/chat/conversations/"+convID.String()+"/autopilot", gotPath)
+		assert.Equal(t, "Bearer tok", gotAuth)
+		assert.JSONEq(t, `{"enabled":true}`, string(gotBody))
+	})
+
+	t.Run("disable_camel_case_response", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"autopilotEnabled":false}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, BearerAuth{Token: "tok"})
+		enabled, err := c.SetConversationAutopilot(context.Background(), convID, false)
+		require.NoError(t, err)
+		assert.False(t, enabled)
+	})
+
+	t.Run("unauthorized_surfaces_sentinel", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, BearerAuth{Token: "tok"})
+		_, err := c.SetConversationAutopilot(context.Background(), convID, true)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrUnauthorized)
+	})
+}
+
+// TestGetConversationAutopilot verifies the GET reads autopilot_enabled off
+// the conversation body and that a 404 surfaces ErrNotFound.
+func TestGetConversationAutopilot(t *testing.T) {
+	convID := uuid.New()
+
+	t.Run("reads_flag", func(t *testing.T) {
+		var gotPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"` + convID.String() + `","autopilot_enabled":true}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, BearerAuth{Token: "tok"})
+		enabled, err := c.GetConversationAutopilot(context.Background(), convID)
+		require.NoError(t, err)
+		assert.True(t, enabled)
+		assert.Equal(t, "/api/v1/chat/conversations/"+convID.String(), gotPath)
+	})
+
+	t.Run("absent_flag_defaults_false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"` + convID.String() + `"}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, BearerAuth{Token: "tok"})
+		enabled, err := c.GetConversationAutopilot(context.Background(), convID)
+		require.NoError(t, err)
+		assert.False(t, enabled)
+	})
+
+	t.Run("not_found_surfaces_sentinel", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, BearerAuth{Token: "tok"})
+		_, err := c.GetConversationAutopilot(context.Background(), convID)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrNotFound)
+	})
+}

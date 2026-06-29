@@ -201,8 +201,8 @@ CREATE TABLE provider_chat_state (
     link_id                  UUID NOT NULL REFERENCES chat_relay_links(id) ON DELETE CASCADE,
     provider_chat_id         VARCHAR(255) NOT NULL,
     moses_conversation_id    UUID,                       -- reused across turns
-    autopilot_enabled        BOOLEAN NOT NULL DEFAULT false,
-    autopilot_session_id     UUID,                       -- active autonomous_sessions row
+    autopilot_enabled        BOOLEAN NOT NULL DEFAULT false, -- local mirror of the per-conversation auto-approve flag (§9)
+    autopilot_session_id     UUID,                       -- RETIRED (autopilot-decouple): always NULL; was the tenant-singleton session pointer
     settings                 JSONB DEFAULT '{}'::jsonb,  -- per-chat prefs: notifications, voice_in_enabled, etc.
     created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -266,22 +266,33 @@ Only after the bearer gate passes does the `MosesHeaders` middleware extract `X-
 
 That's all. Single-file change + test. Estimated ~80 LOC.
 
-## 9. Autopilot enablement from the bot
+## 9. Autopilot enablement from the bot (per-conversation auto-approve)
+
+> **Model change (autopilot-decouple).** Autopilot is no longer a tenant-singleton
+> autonomous *session*. It is **auto-approval of Moses Manager's own platform MCP
+> calls, scoped per MM conversation**. Each linked provider chat binds one Moses
+> conversation (`provider_chat_state.moses_conversation_id`); turning autopilot on
+> flips *that conversation's* flag. Autopilot **launches nothing on its own** — the
+> user tells Moses Manager what to build and MM plans and launches the work
+> (bounded lanes + depth) from inside the conversation. There is no tenant
+> singleton, no cross-user refusal, no concurrency/timeout budget to report, and no
+> terminal session to poll.
 
 The user can type `/autopilot start` in Telegram. The bot:
 
-1. **Pre-flight check**: calls `GET /api/v1/autonomous/active`. The autonomous session is **tenant-singleton** (`autonomous_handlers.go:91`, `autonomous_session_store.GetActiveAutonomousSession` returns per-tenant; `StartSession` would auto-cancel any existing). If a session exists AND its owner is a different user, the bot **refuses** with: "Tenant already has an active autopilot session owned by another user; ask them to stop it first." If owned by the same user, return the existing session info.
-2. If clear, calls `POST /api/v1/autonomous/start` with the user's API key. Body uses platform defaults (3 concurrent, 24h timeout). RBAC: the user must already have `CREATE AUTONOMOUS_SESSIONS` permission — bot doesn't grant it.
-3. Stores the returned `autonomous_session_id` in `provider_chat_state.autopilot_session_id`.
-4. Reports back: "Autopilot started. Session abc12345 — say /autopilot stop to halt."
-5. `/autopilot stop` → `POST /api/v1/autonomous/:id/stop`.
-6. `/autopilot status` → `GET /api/v1/autonomous/:id` formatted as a Telegram message.
+1. Decrypts the link's API key and builds a per-user platform client.
+2. Resolves the chat's bound Moses conversation, creating one (`POST /api/v1/chat/conversations`) and persisting its id when the chat has not opened a thread yet — autopilot is per conversation, so there must be one to flag.
+3. Flips the flag: `PATCH /api/v1/chat/conversations/:id/autopilot` with `{ "enabled": true }`. RBAC: the user needs `USE AI` on the conversation (the same gate as using MM in-browser); a 403 surfaces a friendly "you don't have permission" message and a 401 deactivates the link with `platform_401`.
+4. Mirrors the flag locally on `provider_chat_state.autopilot_enabled` (the platform owns the authoritative value on `chat_conversations.autopilot_enabled`).
+5. Reports back: "Autopilot is ON for this chat. I'll auto-approve Moses Manager's actions here — just tell me what to build…".
+6. `/autopilot stop` → `PATCH …/autopilot` with `{ "enabled": false }`.
+7. `/autopilot status` → `GET /api/v1/chat/conversations/:id`, reporting ON/OFF (and reconciling the local mirror to the platform value).
 
-**Background cleanup**: a periodic sweeper (every 60s) polls `GET /api/v1/autonomous/:id` for any non-null `provider_chat_state.autopilot_session_id`. If the platform reports the session in a terminal state (`completed | cancelled | failed`), the sweeper clears the column and DMs the user a one-line summary (the existing completion-aggregator stamp from CHAT-e2zp/sx1y/p4cy is the source — bot just relays it).
+**No sweeper.** There is no terminal autonomous-session state to reconcile, so the old 60s polling sweeper is removed. Completion / progress notices reach the user through the workspace push surface (`notifyLink` / `pushMessage`, §7), which Moses Manager calls on its event-driven no-gap finishing path.
 
-When MM runs in autopilot it executes against the user's full MM-autonomous tool surface (~92 tools). The bot does not need anything special for this — the user's API key, if minted with `moses-manager-full` profile, gets the same downstream MM behavior. The autopilot session is owned by the user, not the bot.
+When autopilot is ON, MM auto-approves its own platform calls and may launch work (`moses_launch` over lanes, bounded by depth) directly. The bot needs nothing special for this — the user's `moses-manager-full` API key carries the permissions; auto-approval is gated by the per-conversation flag the bot just set.
 
-**Note**: minting `moses-manager-autonomous`-profile keys is admin-only (out of scope per §8). A user wanting autopilot from Telegram uses their `moses-manager-full` key — autopilot is enabled at session-level via the `/autonomous/start` endpoint, not at API-key-profile level. This is the existing model.
+**Note**: minting `moses-manager-autonomous`-profile keys is admin-only (out of scope per §8) and is no longer relevant to Telegram autopilot — autopilot is enabled per conversation via the flag above, not at API-key-profile level.
 
 ## 10. Mobile-ready frontend (admin / linking UI)
 
@@ -321,8 +332,8 @@ Stack: React 19 + TypeScript + Vite + Tailwind. State via Zustand. iframe-SDK au
 | `/help` | List commands. |
 | `/use <tenant_slug>` | For multi-tenant users, switch active tenant. |
 | `/tickets` | Show user's open tickets (calls MM with structured prompt). |
-| `/status` | Show platform status / autopilot session if any. |
-| `/autopilot start\|stop\|status` | See §9. |
+| `/status` | Show platform status / whether autopilot is on for this chat. |
+| `/autopilot start\|stop\|status` | Turn per-conversation auto-approve on/off (see §9). |
 | `/clear` | Start a fresh Moses conversation (new chat_conversation row). |
 | `/dnd <duration>` | Snooze outbound pushes for N hours. |
 

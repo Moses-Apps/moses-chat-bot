@@ -68,7 +68,7 @@ var commandMenu = []telegram.BotCommand{
 	{Command: "help", Description: "List available commands"},
 	{Command: "tickets", Description: "Show your open tickets"},
 	{Command: "status", Description: "Show platform / autopilot status"},
-	{Command: "autopilot", Description: "Start, stop, or check an autopilot session"},
+	{Command: "autopilot", Description: "Turn auto-approve on/off for this chat"},
 	{Command: "clear", Description: "Start a fresh Moses conversation"},
 }
 

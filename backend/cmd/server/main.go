@@ -103,14 +103,15 @@ func main() {
 		relay.InboundOpts{Logger: logger},
 	)
 
-	// Autopilot service: per-user platform calls (Start/Stop/Status) plus a
-	// 60s sweeper that reconciles terminal sessions back into chat-state.
+	// Autopilot service: /autopilot start|stop|status flip the per-conversation
+	// auto-approve flag on the platform (decoupled-autopilot model). There is no
+	// session and no sweeper — completion notices arrive via the workspace push
+	// surface on the event-driven finishing path.
 	autopilotFactory := func(bearer string) autopilot.MosesClient {
 		return mosesclient.NewClient(mosesBase, mosesclient.BearerAuth{Token: bearer})
 	}
-	autopilotSvc := autopilot.New(store, autopilotFactory, envelope, sender, logger)
+	autopilotSvc := autopilot.New(store, autopilotFactory, envelope, logger)
 	inbound.Autopilot = autopilotSvc
-	go autopilotSvc.StartSweeper(ctx, 60*time.Second)
 
 	// Telegram bot configuration (moses-chat-bot-qcq + moses-chat-bot-9so).
 	// The bot token is stored encrypted per-tenant in telegram_bot_config and

@@ -11,8 +11,17 @@ import (
 	"github.com/google/uuid"
 )
 
+// LEGACY (pre-autopilot-decouple). These tenant-singleton autonomous-session
+// calls (/api/v1/autonomous/*) are NO LONGER on the bot's live autopilot path:
+// the decoupled-autopilot model scopes autopilot per MM conversation, so the
+// bot's /autopilot commands now flip the conversation flag via
+// SetConversationAutopilot (see conversations.go). These wrappers are retained
+// only as the legacy surface for as long as the platform runs with
+// MOSES_AUTOPILOT_DECOUPLED_ENABLED=false; they wrap an endpoint the platform
+// still serves behind that flag. Do not wire them into new command flows.
+
 // AutonomousSession mirrors the subset of types.AutonomousSession the
-// bot reports back over Telegram (/autopilot status). Full shape lives
+// bot reported back over Telegram before the decouple. Full shape lives
 // in moses-platform-prep/backend/internal/types/agent_pod_types.go.
 type AutonomousSession struct {
 	ID                   uuid.UUID    `json:"id"`

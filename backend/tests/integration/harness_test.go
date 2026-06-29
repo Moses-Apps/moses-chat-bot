@@ -192,19 +192,16 @@ type mockState struct {
 	createConversationStatus int
 	getMessagesStatus        int // returned on GET .../messages; 0 = 200
 
-	// Autonomous
-	activeSession *mosesclient.AutonomousSession // returned by GET /autonomous/active; nil → 404
-	startSession  *mosesclient.AutonomousSession // returned by POST /autonomous/start
-	startStatus   int                            // 0 = 200
-	getSession    *mosesclient.AutonomousSession // returned by GET /autonomous/:id
-	getStatus     int
-	stopStatus    int
+	// Per-conversation autopilot (decoupled model). convAutopilot tracks the
+	// flag per conversation id; convAutopilotStatus overrides the HTTP status
+	// returned by the PATCH/GET autopilot endpoints (0 = 200).
+	convAutopilot       map[string]bool
+	convAutopilotStatus int
 
 	// Recorded calls (for assertions)
 	streamCalls         int
 	createConvCalls     int
-	startAutoCalls      int
-	stopAutoCalls       int
+	setAutopilotCalls   int
 	deleteAPIKeyCalls   int
 
 	// Last request payloads
@@ -219,8 +216,7 @@ type stateSnapshot struct {
 	mintCount         int
 	streamCalls       int
 	createConvCalls   int
-	startAutoCalls    int
-	stopAutoCalls     int
+	setAutopilotCalls int
 	deleteAPIKeyCalls int
 	lastStreamConv    string
 	lastStreamMsg     string
@@ -233,8 +229,7 @@ func (m *mockState) snapshot() stateSnapshot {
 		mintCount:         m.mintCount,
 		streamCalls:       m.streamCalls,
 		createConvCalls:   m.createConvCalls,
-		startAutoCalls:    m.startAutoCalls,
-		stopAutoCalls:     m.stopAutoCalls,
+		setAutopilotCalls: m.setAutopilotCalls,
 		deleteAPIKeyCalls: m.deleteAPIKeyCalls,
 		lastStreamConv:    m.lastStreamConv,
 		lastStreamMsg:     m.lastStreamMsg,
@@ -247,8 +242,9 @@ func (m *mockState) snapshot() stateSnapshot {
 func newMosesBackendStub(t *testing.T) *mosesBackendStub {
 	t.Helper()
 	state := &mockState{
-		mintKeyID: uuid.New(),
-		mintKey:   "mcp-test-" + uuid.NewString(),
+		mintKeyID:     uuid.New(),
+		mintKey:       "mcp-test-" + uuid.NewString(),
+		convAutopilot: map[string]bool{},
 	}
 	stub := &mosesBackendStub{state: state}
 
@@ -368,65 +364,43 @@ func newMosesBackendStub(t *testing.T) *mosesBackendStub {
 		_ = json.NewEncoder(w).Encode(map[string]any{"messages": msgs})
 	})
 
-	// Autonomous endpoints
-	mux.HandleFunc("GET /api/v1/autonomous/active", func(w http.ResponseWriter, _ *http.Request) {
-		state.mu.Lock()
-		s := state.activeSession
-		state.mu.Unlock()
-		if s == nil {
-			w.WriteHeader(http.StatusNotFound)
-			return
+	// Per-conversation autopilot endpoints (decoupled-autopilot model).
+	// PATCH flips the flag; GET on the conversation reports it.
+	mux.HandleFunc("PATCH /api/v1/chat/conversations/{id}/autopilot", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var body struct {
+			Enabled bool `json:"enabled"`
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(s)
-	})
-	mux.HandleFunc("POST /api/v1/autonomous/start", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
 		state.mu.Lock()
-		state.startAutoCalls++
-		stat := state.startStatus
-		s := state.startSession
+		state.setAutopilotCalls++
+		stat := state.convAutopilotStatus
+		if stat < 400 {
+			state.convAutopilot[id] = body.Enabled
+		}
 		state.mu.Unlock()
 		if stat >= 400 {
 			w.WriteHeader(stat)
 			return
 		}
-		if s == nil {
-			s = &mosesclient.AutonomousSession{
-				ID:        uuid.New(),
-				Mode:      "freeform",
-				Status:    "active",
-				CreatedAt: time.Now(),
-			}
-		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(s)
+		_ = json.NewEncoder(w).Encode(map[string]any{"autopilot_enabled": body.Enabled})
 	})
-	mux.HandleFunc("POST /api/v1/autonomous/{id}/stop", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/v1/chat/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
 		state.mu.Lock()
-		state.stopAutoCalls++
-		stat := state.stopStatus
-		state.mu.Unlock()
-		if stat == 0 {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		w.WriteHeader(stat)
-	})
-	mux.HandleFunc("GET /api/v1/autonomous/{id}", func(w http.ResponseWriter, _ *http.Request) {
-		state.mu.Lock()
-		s := state.getSession
-		stat := state.getStatus
+		stat := state.convAutopilotStatus
+		enabled := state.convAutopilot[id]
 		state.mu.Unlock()
 		if stat >= 400 {
 			w.WriteHeader(stat)
 			return
 		}
-		if s == nil {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(s)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":                id,
+			"autopilot_enabled": enabled,
+		})
 	})
 
 	// GET /api/v1/auth/me — for middleware.RequireUser if any test uses it.
@@ -523,7 +497,7 @@ func newHarness(t *testing.T) *Harness {
 	autopilotFactory := func(bearer string) autopilot.MosesClient {
 		return mosesclient.NewClient(backend.URL(), mosesclient.BearerAuth{Token: bearer})
 	}
-	autoSvc := autopilot.New(store, autopilotFactory, env, sender, logger)
+	autoSvc := autopilot.New(store, autopilotFactory, env, logger)
 	inbound.Autopilot = autoSvc
 
 	ctx, cancel := context.WithCancel(context.Background())

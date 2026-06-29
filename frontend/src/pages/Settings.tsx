@@ -1,10 +1,9 @@
 // Global Settings page (per-user, persisted to localStorage via Zustand).
 //
-// v1 is localStorage-only — these are UI-side preferences (which categories
-// the user wants to *see*, what hours to mute pushes, what defaults the
-// /autopilot slash command should suggest). The MM-skill (bot-architecture)
-// is the thing that ultimately respects them at push time. A follow-up bead
-// tracks server-side cross-device sync.
+// v1 is localStorage-only — these are UI-side preferences (which push
+// categories the user wants to *see* and what hours to mute pushes). The
+// MM-skill (bot-architecture) is the thing that ultimately respects them at
+// push time. A follow-up bead tracks server-side cross-device sync.
 //
 // Auto-save: every control change writes to the store, then a "Saved" toast
 // surfaces top-right.
@@ -12,7 +11,6 @@
 import { useEffect, useState, type ReactElement } from 'react';
 import BentoCard from '@/components/layout/BentoCard';
 import Toggle from '@/components/settings/Toggle';
-import Slider from '@/components/settings/Slider';
 import DurationSelector from '@/components/settings/DurationSelector';
 import { ToastProvider, useToast } from '@/components/Toast';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -37,8 +35,6 @@ function SettingsBody(): ReactElement {
       n4: settings.notifyErrors,
       dnd: settings.dndUntil,
       sched: settings.dndSchedule,
-      apMax: settings.autopilotMaxConcurrent,
-      apTo: settings.autopilotTimeoutHours,
     });
     if (lastSnapshot !== null && lastSnapshot !== snapshot) {
       show('Saved');
@@ -54,8 +50,6 @@ function SettingsBody(): ReactElement {
     settings.dndSchedule.start,
     settings.dndSchedule.end,
     settings.dndSchedule.enabled,
-    settings.autopilotMaxConcurrent,
-    settings.autopilotTimeoutHours,
   ]);
 
   const dndActive =
@@ -92,7 +86,7 @@ function SettingsBody(): ReactElement {
               settings.setNotificationPref({ notifyAutopilotSummaries: v })
             }
             label="Autopilot summaries"
-            description="Periodic rollups while an autopilot session is active."
+            description="Progress and completion rollups for work run while autopilot (auto-approve) is on."
           />
           <Toggle
             checked={settings.notifyErrors}
@@ -170,37 +164,6 @@ function SettingsBody(): ReactElement {
             </div>
           </fieldset>
         </div>
-      </BentoCard>
-
-      <BentoCard
-        title="Autopilot defaults"
-        subtitle="Pre-filled when you say /autopilot start from Telegram"
-        className="lg:col-span-2"
-      >
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Slider
-            value={settings.autopilotMaxConcurrent}
-            onChange={(v) => settings.setAutopilotDefaults({ autopilotMaxConcurrent: v })}
-            min={1}
-            max={10}
-            label="Max concurrent agents"
-            unit=" agents"
-            description="Cap on parallel agent pods inside a session."
-          />
-          <Slider
-            value={settings.autopilotTimeoutHours}
-            onChange={(v) => settings.setAutopilotDefaults({ autopilotTimeoutHours: v })}
-            min={1}
-            max={72}
-            label="Session timeout"
-            unit=" h"
-            description="Autopilot stops automatically after this window."
-          />
-        </div>
-        <p className="mt-2 text-xs text-moses-text-muted">
-          These defaults apply when you say <code>/autopilot start</code> from
-          Telegram.
-        </p>
       </BentoCard>
     </div>
   );

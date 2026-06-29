@@ -145,7 +145,7 @@ func TestE2E_KeyRevoked_LinkDeactivated(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. /autopilot start → status → stop
+// 3. /autopilot start → status → stop (per-conversation auto-approve)
 // ---------------------------------------------------------------------------
 
 func TestE2E_AutopilotStartStop(t *testing.T) {
@@ -155,120 +155,70 @@ func TestE2E_AutopilotStartStop(t *testing.T) {
 	providerUserID := "tg-auto"
 	link := h.completeLinkE2E(t, tenantID, mosesUserID, providerUserID, "mcp-user-auto")
 
-	// Active = nil → start succeeds.
-	newSession := uuid.New()
-	h.Backend.state.mu.Lock()
-	h.Backend.state.activeSession = nil
-	h.Backend.state.startSession = &mosesclient.AutonomousSession{
-		ID:        newSession,
-		TenantID:  tenantID,
-		StartedBy: mosesUserID,
-		Mode:      "freeform",
-		Status:    "active",
-		CreatedAt: time.Now(),
-	}
-	h.Backend.state.mu.Unlock()
-
-	// /autopilot start
+	// /autopilot start — binds a conversation and flips its auto-approve flag.
 	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(providerUserID, "/autopilot start", "ap-1")))
 
 	state, err := h.Store.ListByLink(h.Ctx, link.ID)
 	require.NoError(t, err)
 	require.Len(t, state, 1)
-	require.NotNil(t, state[0].AutopilotSessionID)
-	require.Equal(t, newSession, *state[0].AutopilotSessionID)
+	require.NotNil(t, state[0].MosesConversationID, "start must bind a conversation")
+	require.True(t, state[0].AutopilotEnabled, "start must mirror the flag on")
+	require.Nil(t, state[0].AutopilotSessionID, "the session column is retired")
+	assert.GreaterOrEqual(t, h.Backend.state.snapshot().createConvCalls, 1)
+	assert.GreaterOrEqual(t, h.Backend.state.snapshot().setAutopilotCalls, 1)
 
 	sent := h.Telegram.Snapshot()
 	require.GreaterOrEqual(t, len(sent), 1)
-	assert.Contains(t, sent[0].Msg.Text, "Autopilot started")
-	assert.Contains(t, sent[0].Msg.Text, newSession.String()[:8])
+	assert.Contains(t, sent[0].Msg.Text, "Autopilot is ON")
 
-	// /autopilot status — backend returns the session with running counters.
-	h.Backend.state.mu.Lock()
-	h.Backend.state.getSession = &mosesclient.AutonomousSession{
-		ID:                  newSession,
-		Status:              "active",
-		Mode:                "freeform",
-		TicketsExecuted:     2,
-		TicketsSucceeded:    1,
-		TicketsFailed:       1,
-		MaxConcurrentAgents: 3,
-		MaxRetriesPerTicket: 2,
-		SessionTimeoutHours: 24,
-		CreatedAt:           time.Now().Add(-time.Hour),
-	}
-	h.Backend.state.mu.Unlock()
-
+	// /autopilot status — the platform reports the flag as ON.
 	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(providerUserID, "/autopilot status", "ap-2")))
 	sent = h.Telegram.Snapshot()
-	last := sent[len(sent)-1].Msg.Text
-	assert.Contains(t, last, "Status: active")
-	assert.Contains(t, last, "2 done")
+	assert.Contains(t, sent[len(sent)-1].Msg.Text, "Autopilot is ON")
 
-	// /autopilot stop
+	// /autopilot stop — flips it off.
 	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(providerUserID, "/autopilot stop", "ap-3")))
 	state, err = h.Store.ListByLink(h.Ctx, link.ID)
 	require.NoError(t, err)
-	require.Nil(t, state[0].AutopilotSessionID, "stop should clear the session id")
+	require.False(t, state[0].AutopilotEnabled, "stop should disable the flag")
 
 	sent = h.Telegram.Snapshot()
-	assert.Contains(t, sent[len(sent)-1].Msg.Text, "halted")
-
-	// Backend recorded the stop call.
-	assert.GreaterOrEqual(t, h.Backend.state.snapshot().stopAutoCalls, 1)
+	assert.Contains(t, sent[len(sent)-1].Msg.Text, "Autopilot is OFF")
 }
 
 // ---------------------------------------------------------------------------
-// 4. Tenant-singleton: second user blocked when another user owns the session
+// 4. Per-conversation independence: two users enable autopilot without any
+//    cross-user refusal (the old tenant-singleton model is gone).
 // ---------------------------------------------------------------------------
 
-func TestE2E_Autopilot_TenantSingleton_OtherUserBlocked(t *testing.T) {
+func TestE2E_Autopilot_PerConversationIndependent(t *testing.T) {
 	h := newHarness(t)
 	tenantID := uuid.New()
 	userA := uuid.New()
 	userB := uuid.New()
-	_ = h.completeLinkE2E(t, tenantID, userA, "tg-A", "mcp-user-A")
-	_ = h.completeLinkE2E(t, tenantID, userB, "tg-B", "mcp-user-B")
+	linkA := h.completeLinkE2E(t, tenantID, userA, "tg-A", "mcp-user-A")
+	linkB := h.completeLinkE2E(t, tenantID, userB, "tg-B", "mcp-user-B")
 
-	// User A's GetActiveAutonomous returns nil → A starts the session.
-	aSession := uuid.New()
-	h.Backend.state.mu.Lock()
-	h.Backend.state.activeSession = nil
-	h.Backend.state.startSession = &mosesclient.AutonomousSession{
-		ID:        aSession,
-		TenantID:  tenantID,
-		StartedBy: userA,
-		Status:    "active",
-		Mode:      "freeform",
-		CreatedAt: time.Now(),
-	}
-	h.Backend.state.mu.Unlock()
+	// User A enables autopilot.
 	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg("tg-A", "/autopilot start", "tsa-1")))
 	aSnapshot := h.Telegram.Snapshot()
 	require.GreaterOrEqual(t, len(aSnapshot), 1)
-	assert.Contains(t, aSnapshot[len(aSnapshot)-1].Msg.Text, "Autopilot started")
+	assert.Contains(t, aSnapshot[len(aSnapshot)-1].Msg.Text, "Autopilot is ON")
 
-	startCallsBefore := h.Backend.state.snapshot().startAutoCalls
-
-	// Now B's GetActiveAutonomous returns A's session → refused.
-	h.Backend.state.mu.Lock()
-	h.Backend.state.activeSession = &mosesclient.AutonomousSession{
-		ID:        aSession,
-		TenantID:  tenantID,
-		StartedBy: userA,
-		Status:    "active",
-	}
-	h.Backend.state.mu.Unlock()
+	// User B enables autopilot too — no refusal, fully independent.
 	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg("tg-B", "/autopilot start", "tsb-1")))
-
 	bSnapshot := h.Telegram.Snapshot()
 	last := bSnapshot[len(bSnapshot)-1].Msg.Text
-	assert.Contains(t, last, "another user")
-	assert.Contains(t, last, "/autopilot stop")
+	assert.Contains(t, last, "Autopilot is ON")
+	assert.NotContains(t, last, "another user", "the tenant-singleton refusal is gone")
 
-	// No new start call was issued.
-	assert.Equal(t, startCallsBefore, h.Backend.state.snapshot().startAutoCalls,
-		"a refusal must not trigger POST /autonomous/start")
+	// Both links carry their own enabled flag.
+	for _, lk := range []uuid.UUID{linkA.ID, linkB.ID} {
+		st, err := h.Store.ListByLink(h.Ctx, lk)
+		require.NoError(t, err)
+		require.Len(t, st, 1)
+		assert.True(t, st[0].AutopilotEnabled)
+	}
 }
 
 // ---------------------------------------------------------------------------

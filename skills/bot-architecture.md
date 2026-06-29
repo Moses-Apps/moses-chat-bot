@@ -26,7 +26,7 @@ Tenant safety: every call is already scoped to the calling tenant by the workspa
 - Terminal deploy outcomes the user is waiting on — succeeded or failed.
 - Human-approval-required states blocking forward progress.
 - Agent-pod completion for work the user explicitly kicked off.
-- Autopilot session start, completion, or failure.
+- Completion or failure of work launched while autopilot (per-conversation auto-approve) is on.
 - Security or license alerts (key revoked, license expiring this week, quota hit).
 - Hard errors that block the user from continuing.
 

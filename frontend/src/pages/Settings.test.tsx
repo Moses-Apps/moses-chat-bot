@@ -14,8 +14,6 @@ function reset(): void {
     notifyErrors: true,
     dndUntil: null,
     dndSchedule: { start: '22:00', end: '08:00', enabled: false },
-    autopilotMaxConcurrent: 3,
-    autopilotTimeoutHours: 24,
   });
 }
 
@@ -66,13 +64,6 @@ describe('<Settings />', () => {
     render(<Settings />);
     fireEvent.click(screen.getByRole('button', { name: /resume now/i }));
     expect(useSettingsStore.getState().dndUntil).toBeNull();
-  });
-
-  it('autopilot sliders update store values', () => {
-    render(<Settings />);
-    const slider = screen.getByLabelText(/max concurrent agents/i) as HTMLInputElement;
-    fireEvent.change(slider, { target: { value: '7' } });
-    expect(useSettingsStore.getState().autopilotMaxConcurrent).toBe(7);
   });
 
   it('has no axe violations', async () => {

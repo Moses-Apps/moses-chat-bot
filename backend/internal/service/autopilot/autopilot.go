@@ -1,14 +1,19 @@
 // Package autopilot implements the `/autopilot start|stop|status` slash
-// commands plus a background sweeper that reconciles terminal autonomous
-// sessions back into provider_chat_state.
+// commands under the decoupled-autopilot model.
 //
-// Per SPEC §9 the autonomous session is tenant-singleton; Start performs
-// an explicit pre-flight check against the platform so that two users in
-// the same tenant cannot stomp each other's sessions. Stop / Status read
-// the session id off the local chat-state row and round-trip the platform
-// once per command. The Sweeper polls non-null session ids on a fixed
-// interval and clears + DMs on terminal status (completed | cancelled |
-// failed), 404 (admin-deleted), and 401 (platform_401 deactivation).
+// Autopilot is auto-approval of Moses Manager's own platform MCP calls,
+// scoped per MM CONVERSATION (not per tenant — that was the old, broken
+// tenant-singleton session model). Each linked provider chat binds one
+// Moses conversation (provider_chat_state.moses_conversation_id); turning
+// autopilot on flips that conversation's autopilot_enabled flag on the
+// platform so MM auto-approves its own actions there. Autopilot LAUNCHES
+// NOTHING on its own — the user just tells Moses Manager what to build and
+// MM plans and launches it (bounded lanes+depth) from inside the
+// conversation. There is no session, no concurrency budget to report, and
+// no terminal state to poll: completion notices arrive via the workspace
+// push surface (notifyLink / pushMessage), which MM calls on the
+// event-driven no-gap finishing path. That is why this package no longer
+// runs a background sweeper.
 package autopilot
 
 import (
@@ -16,53 +21,35 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/google/uuid"
 
 	"moses-chat-bot/backend/internal/db"
 	"moses-chat-bot/backend/internal/mosesclient"
-	"moses-chat-bot/backend/internal/provider"
 	"moses-chat-bot/backend/internal/service/crypto"
 )
 
 // Store is the narrow database surface this service needs. The concrete
 // *db.Store satisfies it (compile-time check at the bottom of this file).
-// We deliberately keep the surface tight so unit tests can substitute an
-// in-memory fake without dragging the rest of the store along.
-//
-// Tenant isolation: every method except ListWithActiveAutopilot and
-// GetLinkByIDAnyTenant takes tenant_id (directly or implicitly via the
-// link row). Those two are the documented cross-tenant exceptions — the
-// sweeper needs them to iterate every tenant's pending session and
-// resolve the link row before it knows the tenant. The pair is used
-// strictly inside the sweeper loop and never exposed outwards.
+// Every method is tenant-scoped (directly or implicitly via the link row);
+// the cross-tenant sweeper lookups of the old model are gone.
 type Store interface {
-	// UpdateAutopilot writes (autopilot_enabled, autopilot_session_id) to
-	// the provider_chat_state row keyed by (link_id, provider_chat_id).
-	UpdateAutopilot(ctx context.Context, linkID uuid.UUID, providerChatID string, sessionID *uuid.UUID, enabled bool) error
-
 	// GetOrCreate returns the (link_id, provider_chat_id) chat-state row,
-	// creating an empty one on demand. Start needs this because the user
-	// may type /autopilot before any regular message has materialised a
-	// row.
+	// creating an empty one on demand. The /autopilot commands need this
+	// because the user may type /autopilot before any regular message has
+	// materialised a row (and thus before a conversation exists).
 	GetOrCreate(ctx context.Context, linkID uuid.UUID, providerChatID string) (*db.ProviderChatState, error)
 
-	// ListWithActiveAutopilot returns every chat-state row whose
-	// autopilot_session_id is non-null. The query is cross-tenant on
-	// purpose — the sweeper iterates every tenant's pending session
-	// then re-resolves each link tenant-scoped via GetLinkByIDAnyTenant.
-	ListWithActiveAutopilot(ctx context.Context) ([]db.ProviderChatState, error)
+	// UpdateConversationID persists the bound Moses conversation id when
+	// /autopilot start has to create one before it can flip the flag.
+	UpdateConversationID(ctx context.Context, linkID uuid.UUID, providerChatID string, conversationID uuid.UUID) error
 
-	// GetLinkByIDAnyTenant is the cross-tenant link lookup the sweeper
-	// uses after ListWithActiveAutopilot. The concrete *db.Store
-	// implements this with a deliberate cross-tenant SELECT (already
-	// scoped to read-only and to internal callers in store.go).
-	GetLinkByIDAnyTenant(ctx context.Context, id uuid.UUID) (*db.ChatRelayLink, error)
+	// SetAutopilotEnabled mirrors the per-conversation autopilot flag locally
+	// (the platform owns the authoritative value on chat_conversations).
+	SetAutopilotEnabled(ctx context.Context, linkID uuid.UUID, providerChatID string, enabled bool) error
 
-	// DeactivateLink is invoked when the sweeper observes a 401 against
-	// the platform: the API key was revoked, the link is no longer
-	// usable, and the user should be told to relink.
+	// DeactivateLink is invoked when the platform returns 401: the API key
+	// was revoked, the link is unusable, and the user must re-link.
 	DeactivateLink(ctx context.Context, tenantID uuid.UUID, id uuid.UUID, reason string) error
 }
 
@@ -70,38 +57,36 @@ type Store interface {
 // service touches. We rely on a factory so each user's API key drives its
 // own bearer; reusing a single client across users would leak credentials.
 type MosesClient interface {
-	StartAutonomous(ctx context.Context, opts mosesclient.AutonomousStartOpts) (*mosesclient.AutonomousSession, error)
-	StopAutonomous(ctx context.Context, sessionID uuid.UUID) error
-	GetAutonomous(ctx context.Context, sessionID uuid.UUID) (*mosesclient.AutonomousSession, error)
-	GetActiveAutonomous(ctx context.Context) (*mosesclient.AutonomousSession, error)
+	// CreateConversation opens a fresh Moses conversation. /autopilot start
+	// uses it when the chat has not yet bound one (so there is something to
+	// flag).
+	CreateConversation(ctx context.Context, opts mosesclient.CreateConversationOpts) (*mosesclient.Conversation, error)
+
+	// SetConversationAutopilot flips the per-conversation auto-approve flag
+	// and returns the persisted value.
+	SetConversationAutopilot(ctx context.Context, conversationID uuid.UUID, enabled bool) (bool, error)
+
+	// GetConversationAutopilot reads the current per-conversation flag.
+	GetConversationAutopilot(ctx context.Context, conversationID uuid.UUID) (bool, error)
 }
 
-// ClientFactory constructs a MosesClient authenticated as the link's
-// user. Production wires this to a closure around mosesclient.NewClient +
+// ClientFactory constructs a MosesClient authenticated as the link's user.
+// Production wires this to a closure around mosesclient.NewClient +
 // BearerAuth; tests substitute a fake that records calls.
 type ClientFactory func(bearer string) MosesClient
 
-// Sender is the narrow outbound surface this service needs. relay.Sender
-// satisfies it. Defining the interface here (rather than importing
-// relay.Sender directly) breaks the package import cycle that would form
-// when relay/inbound.go calls into autopilot to dispatch slash commands.
-type Sender interface {
-	SendToLink(ctx context.Context, link *db.ChatRelayLink, msg provider.OutboundMessage, mosesConversationID *uuid.UUID) (uuid.UUID, error)
-}
-
-// Service owns the command + sweeper logic. Construct via New.
+// Service owns the /autopilot command logic. Construct via New.
 type Service struct {
 	Store    Store
 	Factory  ClientFactory
 	Envelope *crypto.Envelope
-	Sender   Sender
 	Logger   *slog.Logger
 }
 
-// New constructs a Service with safe defaults. All deps are required for
-// production; tests pass fakes for Store/Factory/Sender. logger may be
-// nil — slog.Default is used in that case.
-func New(store Store, factory ClientFactory, env *crypto.Envelope, sender Sender, logger *slog.Logger) *Service {
+// New constructs a Service with safe defaults. Store/Factory/Envelope are
+// required for production; tests pass fakes. logger may be nil —
+// slog.Default is used in that case.
+func New(store Store, factory ClientFactory, env *crypto.Envelope, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -109,82 +94,56 @@ func New(store Store, factory ClientFactory, env *crypto.Envelope, sender Sender
 		Store:    store,
 		Factory:  factory,
 		Envelope: env,
-		Sender:   sender,
 		Logger:   logger,
 	}
 }
 
-// Start handles `/autopilot start`. Returns the reply text to send back
-// to the user.
+// Start handles `/autopilot start`: turn auto-approval ON for this chat's
+// bound Moses conversation. Returns the reply text.
 //
-// Flow (per SPEC §9):
+// Flow:
 //  1. Decrypt the link's API key and build a per-user platform client.
-//  2. Pre-flight: GET /autonomous/active.
-//     - If a session exists AND owned by this user: "already running".
-//     - If a session exists AND owned by someone else: refuse — tenant
-//     singleton must not be silently stomped.
-//     - If nil: proceed.
-//  3. POST /autonomous/start with platform defaults (no overrides). On
-//     403 surface a friendly RBAC message.
-//  4. Persist (autopilot_session_id, autopilot_enabled=true) on the
-//     chat-state row.
+//  2. Resolve (or create) the bound conversation — autopilot is per
+//     conversation, so we need one to flag.
+//  3. PATCH the conversation's autopilot flag to true. 403 → friendly RBAC
+//     message; 401 → deactivate link + re-link prompt.
+//  4. Mirror the flag locally.
 func (s *Service) Start(ctx context.Context, link *db.ChatRelayLink, providerChatID string) (string, error) {
 	if link == nil {
 		return "", errors.New("autopilot: nil link")
 	}
 
-	bearer, err := s.decryptBearer(link)
+	client, err := s.clientFor(link)
 	if err != nil {
 		return "", err
 	}
-	client := s.Factory(bearer)
 
-	// Pre-flight: tenant-singleton check.
-	active, err := client.GetActiveAutonomous(ctx)
+	convID, err := s.ensureConversation(ctx, client, link, providerChatID)
 	if err != nil {
-		return "", fmt.Errorf("autopilot: pre-flight: %w", err)
-	}
-	if active != nil {
-		if active.StartedBy == link.MosesUserID {
-			// Same user — be idempotent: persist the row (the user might
-			// have started the session via the web UI) and report back.
-			if err := s.persistSession(ctx, link.ID, providerChatID, &active.ID, true); err != nil {
-				return "", fmt.Errorf("autopilot: persist existing session: %w", err)
-			}
-			return fmt.Sprintf(
-				"Autopilot is already running for you. Session %s — say /autopilot stop to halt.",
-				shortID(active.ID),
-			), nil
+		if reply, handled := s.friendlyClientError(ctx, link, err); handled {
+			return reply, nil
 		}
-		return "Tenant has an active autopilot owned by another user; ask them to /autopilot stop first.", nil
+		return "", fmt.Errorf("autopilot: ensure conversation: %w", err)
 	}
 
-	// Start. Platform defaults (no overrides).
-	session, err := client.StartAutonomous(ctx, mosesclient.AutonomousStartOpts{})
-	if err != nil {
-		if errors.Is(err, mosesclient.ErrForbidden) {
-			return "You lack CREATE AUTONOMOUS_SESSIONS for this tenant.", nil
+	if _, err := client.SetConversationAutopilot(ctx, convID, true); err != nil {
+		if reply, handled := s.friendlyClientError(ctx, link, err); handled {
+			return reply, nil
 		}
-		if errors.Is(err, mosesclient.ErrUnauthorized) {
-			// Best-effort link deactivation; the user has nothing to do
-			// with the key any more.
-			_ = s.Store.DeactivateLink(ctx, link.TenantID, link.ID, "platform_401")
-			return "Your Moses key was revoked — please /unlink and re-link from the web UI.", nil
-		}
-		return "", fmt.Errorf("autopilot: start: %w", err)
+		return "", fmt.Errorf("autopilot: enable: %w", err)
 	}
 
-	if err := s.persistSession(ctx, link.ID, providerChatID, &session.ID, true); err != nil {
-		return "", fmt.Errorf("autopilot: persist session: %w", err)
+	if err := s.Store.SetAutopilotEnabled(ctx, link.ID, providerChatID, true); err != nil {
+		return "", fmt.Errorf("autopilot: persist enabled: %w", err)
 	}
 
-	return fmt.Sprintf(
-		"Autopilot started. Session %s — say /autopilot stop to halt.",
-		shortID(session.ID),
-	), nil
+	return "Autopilot is ON for this chat. I'll auto-approve Moses Manager's actions here — " +
+		"just tell me what to build and Moses Manager will plan it and launch the work. " +
+		"Say /autopilot stop to turn it off.", nil
 }
 
-// Stop handles `/autopilot stop`. Returns the reply text.
+// Stop handles `/autopilot stop`: turn auto-approval OFF for this chat's
+// bound conversation. Returns the reply text.
 func (s *Service) Stop(ctx context.Context, link *db.ChatRelayLink, providerChatID string) (string, error) {
 	if link == nil {
 		return "", errors.New("autopilot: nil link")
@@ -194,42 +153,42 @@ func (s *Service) Stop(ctx context.Context, link *db.ChatRelayLink, providerChat
 	if err != nil {
 		return "", fmt.Errorf("autopilot: load state: %w", err)
 	}
-	if state.AutopilotSessionID == nil {
-		return "No autopilot active.", nil
+	if state.MosesConversationID == nil {
+		// No bound conversation → autopilot was never on for this chat.
+		_ = s.Store.SetAutopilotEnabled(ctx, link.ID, providerChatID, false)
+		return "Autopilot is already off for this chat.", nil
 	}
-	sessionID := *state.AutopilotSessionID
+	convID := *state.MosesConversationID
 
-	bearer, err := s.decryptBearer(link)
+	client, err := s.clientFor(link)
 	if err != nil {
 		return "", err
 	}
-	client := s.Factory(bearer)
 
-	if err := client.StopAutonomous(ctx, sessionID); err != nil {
+	if _, err := client.SetConversationAutopilot(ctx, convID, false); err != nil {
 		switch {
 		case errors.Is(err, mosesclient.ErrNotFound):
-			// Already gone on the platform side. Clear local bookkeeping
-			// and report success — surfacing "not found" would confuse
-			// the user.
-			if clearErr := s.persistSession(ctx, link.ID, providerChatID, nil, false); clearErr != nil {
-				return "", fmt.Errorf("autopilot: clear stale session: %w", clearErr)
-			}
-			return fmt.Sprintf("Autopilot session %s was already stopped. Cleared.", shortID(sessionID)), nil
+			// Conversation gone on the platform → autopilot is moot. Clear
+			// the local mirror and report success rather than confusing the
+			// user with "not found".
+			_ = s.Store.SetAutopilotEnabled(ctx, link.ID, providerChatID, false)
+			return "Autopilot is off for this chat.", nil
 		case errors.Is(err, mosesclient.ErrUnauthorized):
 			_ = s.Store.DeactivateLink(ctx, link.TenantID, link.ID, "platform_401")
-			return "Your Moses key was revoked — please /unlink and re-link from the web UI.", nil
+			return revokedKeyReply, nil
 		default:
-			return "", fmt.Errorf("autopilot: stop: %w", err)
+			return "", fmt.Errorf("autopilot: disable: %w", err)
 		}
 	}
 
-	if err := s.persistSession(ctx, link.ID, providerChatID, nil, false); err != nil {
-		return "", fmt.Errorf("autopilot: clear session: %w", err)
+	if err := s.Store.SetAutopilotEnabled(ctx, link.ID, providerChatID, false); err != nil {
+		return "", fmt.Errorf("autopilot: persist disabled: %w", err)
 	}
-	return fmt.Sprintf("Autopilot stopped. Session %s halted.", shortID(sessionID)), nil
+	return "Autopilot is OFF for this chat. Moses Manager will ask for your approval before acting.", nil
 }
 
-// Status handles `/autopilot status`. Returns the reply text.
+// Status handles `/autopilot status`: report whether auto-approval is on for
+// this chat's bound conversation. Returns the reply text.
 func (s *Service) Status(ctx context.Context, link *db.ChatRelayLink, providerChatID string) (string, error) {
 	if link == nil {
 		return "", errors.New("autopilot: nil link")
@@ -239,275 +198,105 @@ func (s *Service) Status(ctx context.Context, link *db.ChatRelayLink, providerCh
 	if err != nil {
 		return "", fmt.Errorf("autopilot: load state: %w", err)
 	}
-	if state.AutopilotSessionID == nil {
-		return "No autopilot active.", nil
+	if state.MosesConversationID == nil {
+		return "Autopilot is off for this chat. Turn it on with /autopilot start.", nil
 	}
-	sessionID := *state.AutopilotSessionID
+	convID := *state.MosesConversationID
 
-	bearer, err := s.decryptBearer(link)
+	client, err := s.clientFor(link)
 	if err != nil {
 		return "", err
 	}
-	client := s.Factory(bearer)
 
-	session, err := client.GetAutonomous(ctx, sessionID)
+	enabled, err := client.GetConversationAutopilot(ctx, convID)
 	if err != nil {
 		switch {
 		case errors.Is(err, mosesclient.ErrNotFound):
-			// Platform forgot about the session — clear our pointer so
-			// the next /autopilot start works without manual cleanup.
-			if clearErr := s.persistSession(ctx, link.ID, providerChatID, nil, false); clearErr != nil {
-				return "", fmt.Errorf("autopilot: clear stale session: %w", clearErr)
-			}
-			return fmt.Sprintf("Autopilot session %s no longer exists on Moses. Cleared local pointer.", shortID(sessionID)), nil
+			_ = s.Store.SetAutopilotEnabled(ctx, link.ID, providerChatID, false)
+			return "Autopilot is off for this chat (the conversation no longer exists). Send a message or /autopilot start to begin a new one.", nil
 		case errors.Is(err, mosesclient.ErrUnauthorized):
 			_ = s.Store.DeactivateLink(ctx, link.TenantID, link.ID, "platform_401")
-			return "Your Moses key was revoked — please /unlink and re-link from the web UI.", nil
+			return revokedKeyReply, nil
 		default:
 			return "", fmt.Errorf("autopilot: status: %w", err)
 		}
 	}
 
-	return formatStatus(session), nil
+	// Reconcile the local mirror with the platform's authoritative value.
+	if enabled != state.AutopilotEnabled {
+		_ = s.Store.SetAutopilotEnabled(ctx, link.ID, providerChatID, enabled)
+	}
+
+	if enabled {
+		return "Autopilot is ON for this chat — Moses Manager auto-approves its own actions here. " +
+			"Tell it what to build and it will plan and launch the work.", nil
+	}
+	return "Autopilot is OFF for this chat. Moses Manager will ask for approval before acting. " +
+		"Turn it on with /autopilot start.", nil
 }
 
-// SweepTerminalSessions polls once and acts on terminal / 404 / 401 rows.
-// Exported for the test path; production callers should use StartSweeper.
-func (s *Service) SweepTerminalSessions(ctx context.Context) error {
-	rows, err := s.Store.ListWithActiveAutopilot(ctx)
+// ensureConversation returns the chat's bound Moses conversation id,
+// creating and persisting one when the chat has not opened a thread yet.
+func (s *Service) ensureConversation(
+	ctx context.Context,
+	client MosesClient,
+	link *db.ChatRelayLink,
+	providerChatID string,
+) (uuid.UUID, error) {
+	state, err := s.Store.GetOrCreate(ctx, link.ID, providerChatID)
 	if err != nil {
-		return fmt.Errorf("autopilot: list active: %w", err)
+		return uuid.Nil, fmt.Errorf("autopilot: load state: %w", err)
 	}
-	for i := range rows {
-		row := rows[i]
-		s.sweepOne(ctx, row)
+	if state.MosesConversationID != nil {
+		return *state.MosesConversationID, nil
 	}
-	return nil
-}
 
-// StartSweeper launches the background poll loop. It runs until ctx is
-// cancelled. interval <= 0 falls back to 60s (the SPEC §9 default).
-func (s *Service) StartSweeper(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		interval = 60 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	// Fire one sweep immediately so terminal sessions get cleared without
-	// waiting up to a full interval on startup.
-	if err := s.SweepTerminalSessions(ctx); err != nil {
-		s.Logger.Warn("autopilot sweep failed", slog.String("err", err.Error()))
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := s.SweepTerminalSessions(ctx); err != nil {
-				s.Logger.Warn("autopilot sweep failed", slog.String("err", err.Error()))
-			}
-		}
-	}
-}
-
-// sweepOne handles one row, resolving its link tenant-scoped and acting
-// on the platform's response. Per-row errors are logged but never abort
-// the broader sweep: one bad row must not stall every other tenant's
-// reconciliation.
-func (s *Service) sweepOne(ctx context.Context, row db.ProviderChatState) {
-	if row.AutopilotSessionID == nil {
-		return
-	}
-	sessionID := *row.AutopilotSessionID
-
-	// ListWithActiveAutopilot is cross-tenant; resolve the tenant now via
-	// the documented cross-tenant link lookup (see Store doc).
-	link, err := s.Store.GetLinkByIDAnyTenant(ctx, row.LinkID)
+	title := fmt.Sprintf("%s: %s", link.Provider, link.ProviderUserID)
+	conv, err := client.CreateConversation(ctx, mosesclient.CreateConversationOpts{
+		Title:  &title,
+		Source: "chat-bot-bridge",
+	})
 	if err != nil {
-		if db.IsNoRows(err) {
-			// Link was hard-deleted while we held a dangling chat-state
-			// row. Clear the pointer so we don't poll forever.
-			_ = s.Store.UpdateAutopilot(ctx, row.LinkID, row.ProviderChatID, nil, false)
-			return
-		}
-		s.Logger.Warn("autopilot sweep: resolve link",
-			slog.String("link_id", row.LinkID.String()),
-			slog.String("err", err.Error()),
-		)
-		return
+		return uuid.Nil, err
 	}
-
-	bearer, err := s.Envelope.Decrypt(link.TenantID, link.EncryptedAPIKey, link.EncryptionKeyID)
-	if err != nil {
-		s.Logger.Warn("autopilot sweep: decrypt",
-			slog.String("link_id", link.ID.String()),
-			slog.String("err", err.Error()),
-		)
-		return
-	}
-	client := s.Factory(string(bearer))
-
-	session, err := client.GetAutonomous(ctx, sessionID)
-	if err != nil {
-		switch {
-		case errors.Is(err, mosesclient.ErrNotFound):
-			_ = s.persistSession(ctx, link.ID, row.ProviderChatID, nil, false)
-			s.dm(ctx, link, "Autopilot session vanished; cleared bookkeeping.")
-		case errors.Is(err, mosesclient.ErrUnauthorized):
-			_ = s.Store.DeactivateLink(ctx, link.TenantID, link.ID, "platform_401")
-			s.dm(ctx, link, "Your Moses key was revoked — please /unlink and re-link from the web UI.")
-		default:
-			s.Logger.Warn("autopilot sweep: get session",
-				slog.String("session_id", sessionID.String()),
-				slog.String("err", err.Error()),
-			)
-		}
-		return
-	}
-
-	if !isTerminal(session.Status) {
-		return
-	}
-
-	if err := s.persistSession(ctx, link.ID, row.ProviderChatID, nil, false); err != nil {
-		s.Logger.Warn("autopilot sweep: clear",
+	if err := s.Store.UpdateConversationID(ctx, link.ID, providerChatID, conv.ID); err != nil {
+		s.Logger.Warn("autopilot: persist conversation id",
 			slog.String("link_id", link.ID.String()),
 			slog.String("err", err.Error()),
 		)
 	}
-	s.dm(ctx, link, completionSummary(session))
+	return conv.ID, nil
 }
 
-// persistSession is the single write path for autopilot bookkeeping.
-// Centralised so future shape changes (e.g. recording last-status) have
-// one call site to update.
-func (s *Service) persistSession(ctx context.Context, linkID uuid.UUID, providerChatID string, sessionID *uuid.UUID, enabled bool) error {
-	// Make sure a chat-state row exists before we try to update it; the
-	// user might have run /autopilot start before sending any regular
-	// message, in which case the relay-level GetOrCreate hasn't fired.
-	if _, err := s.Store.GetOrCreate(ctx, linkID, providerChatID); err != nil {
-		return err
-	}
-	return s.Store.UpdateAutopilot(ctx, linkID, providerChatID, sessionID, enabled)
-}
-
-func (s *Service) decryptBearer(link *db.ChatRelayLink) (string, error) {
+// clientFor decrypts the link's API key and builds a per-user platform
+// client.
+func (s *Service) clientFor(link *db.ChatRelayLink) (MosesClient, error) {
 	plaintext, err := s.Envelope.Decrypt(link.TenantID, link.EncryptedAPIKey, link.EncryptionKeyID)
 	if err != nil {
-		return "", fmt.Errorf("autopilot: decrypt api key: %w", err)
+		return nil, fmt.Errorf("autopilot: decrypt api key: %w", err)
 	}
-	return string(plaintext), nil
+	return s.Factory(string(plaintext)), nil
 }
 
-// dm pushes a DM to the link's primary chat. Failures are logged and
-// swallowed: the user not receiving a sweeper notice is annoying but not
-// a reason to retry forever.
-func (s *Service) dm(ctx context.Context, link *db.ChatRelayLink, text string) {
-	if s.Sender == nil {
-		return
-	}
-	if _, err := s.Sender.SendToLink(ctx, link, provider.OutboundMessage{Text: text}, nil); err != nil {
-		s.Logger.Warn("autopilot dm failed",
-			slog.String("link_id", link.ID.String()),
-			slog.String("err", err.Error()),
-		)
+// friendlyClientError maps the two platform errors that warrant a canned
+// user-facing reply (403 RBAC, 401 revoked key) into reply text, performing
+// the link deactivation side-effect on 401. handled=false for everything
+// else, leaving the caller to wrap and propagate.
+func (s *Service) friendlyClientError(ctx context.Context, link *db.ChatRelayLink, err error) (string, bool) {
+	switch {
+	case errors.Is(err, mosesclient.ErrForbidden):
+		return "You don't have permission to enable autopilot in this workspace (USE AI is required).", true
+	case errors.Is(err, mosesclient.ErrUnauthorized):
+		_ = s.Store.DeactivateLink(ctx, link.TenantID, link.ID, "platform_401")
+		return revokedKeyReply, true
+	default:
+		return "", false
 	}
 }
 
-// ---------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------
+const revokedKeyReply = "Your Moses key was revoked — please /unlink and re-link from the web UI."
 
-// isTerminal reports whether a session status is one the sweeper should
-// act on. Mirrors the platform's autonomous-session lifecycle.
-func isTerminal(status string) bool {
-	switch status {
-	case "completed", "cancelled", "canceled", "failed":
-		return true
-	}
-	return false
-}
-
-// completionSummary picks the best human-readable text for a terminal
-// session: the platform's persisted Summary (set by CompletionAggregator)
-// if available, otherwise a counter-derived fallback.
-func completionSummary(session *mosesclient.AutonomousSession) string {
-	if session.Summary != nil && *session.Summary != "" {
-		return *session.Summary
-	}
-	return fmt.Sprintf(
-		"Autopilot %s: %d tickets attempted (%d succeeded, %d failed, %d skipped).",
-		session.Status,
-		session.TicketsExecuted,
-		session.TicketsSucceeded,
-		session.TicketsFailed,
-		session.TicketsSkipped,
-	)
-}
-
-// formatStatus renders /autopilot status output. Multi-line; Telegram is
-// happy with that.
-func formatStatus(session *mosesclient.AutonomousSession) string {
-	lines := []string{
-		fmt.Sprintf("Autopilot session %s", shortID(session.ID)),
-		fmt.Sprintf("Status: %s", session.Status),
-		fmt.Sprintf("Mode: %s", session.Mode),
-		fmt.Sprintf("Tickets: %d done (%d ok / %d failed / %d skipped)",
-			session.TicketsExecuted,
-			session.TicketsSucceeded,
-			session.TicketsFailed,
-			session.TicketsSkipped,
-		),
-		fmt.Sprintf("Concurrency: %d, retries: %d, timeout: %dh",
-			session.MaxConcurrentAgents,
-			session.MaxRetriesPerTicket,
-			session.SessionTimeoutHours,
-		),
-		fmt.Sprintf("Started: %s", session.CreatedAt.UTC().Format(time.RFC3339)),
-	}
-	if session.CompletedAt.Time != nil {
-		lines = append(lines, fmt.Sprintf("Completed: %s", session.CompletedAt.Time.UTC().Format(time.RFC3339)))
-	}
-	if session.Summary != nil && *session.Summary != "" {
-		lines = append(lines, "Summary: "+*session.Summary)
-	}
-	return joinLines(lines)
-}
-
-func joinLines(lines []string) string {
-	if len(lines) == 0 {
-		return ""
-	}
-	var n int
-	for _, l := range lines {
-		n += len(l) + 1
-	}
-	out := make([]byte, 0, n)
-	for i, l := range lines {
-		if i > 0 {
-			out = append(out, '\n')
-		}
-		out = append(out, l...)
-	}
-	return string(out)
-}
-
-// shortID returns the first 8 hex chars of a UUID. Telegram users care
-// about which session, not full canonical formatting.
-func shortID(id uuid.UUID) string {
-	s := id.String()
-	if len(s) >= 8 {
-		return s[:8]
-	}
-	return s
-}
-
-// ---------------------------------------------------------------------
-// Compile-time assertions
-// ---------------------------------------------------------------------
-
-// _ ensures *db.Store can act as the autopilot Store. UpdateAutopilot,
-// GetOrCreate, ListWithActiveAutopilot, GetLinkByIDAnyTenant,
-// DeactivateLink all exist on the concrete store.
+// _ ensures *db.Store can act as the autopilot Store: GetOrCreate,
+// UpdateConversationID, SetAutopilotEnabled, DeactivateLink all exist on the
+// concrete store.
 var _ Store = (*db.Store)(nil)

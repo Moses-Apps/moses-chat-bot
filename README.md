@@ -98,8 +98,9 @@ Full design in [SPEC.md](./SPEC.md).
 - Inbound relay: Telegram → Moses Manager streaming with WS-backed multi-tool loops.
 - Outbound push: workspace-tool OpenAPI surface (`/api/v1/push/message`,
   `/api/v1/links`, `/api/v1/links/:id/notify`, `/api/v1/messages`).
-- Autopilot control from Telegram via `/autopilot start|stop|status`, with the
-  tenant-singleton constraint enforced and a one-line summary DMed at session end.
+- Autopilot control from Telegram via `/autopilot start|stop|status` — per-conversation
+  auto-approve of Moses Manager's own actions (no tenant-singleton session, no auto-launch;
+  MM plans and launches the work, then messages you back on completion via the push surface).
 - Linking flow: 60-second 6-digit codes minted in the bot's embedded admin UI,
   AES-256-GCM-encrypted per-user keys with tenant-derived DEKs.
 - Conversation persistence: messages logged to PostgreSQL for audit and per-chat

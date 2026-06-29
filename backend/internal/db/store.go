@@ -502,11 +502,17 @@ func (s *Store) ClearConversationID(ctx context.Context, linkID uuid.UUID, provi
 	return err
 }
 
-func (s *Store) UpdateAutopilot(
+// SetAutopilotEnabled writes the per-conversation autopilot (auto-approve)
+// flag on the chat-state row and clears the now-retired autopilot_session_id.
+// This is the decoupled-autopilot write path: the platform owns the real flag
+// on chat_conversations.autopilot_enabled; this column is a local mirror so the
+// bot (and its admin frontend) can read autopilot state without a platform
+// round-trip. autopilot_session_id is always nulled — the tenant-singleton
+// session model it pointed at is gone.
+func (s *Store) SetAutopilotEnabled(
 	ctx context.Context,
 	linkID uuid.UUID,
 	providerChatID string,
-	sessionID *uuid.UUID,
 	enabled bool,
 ) error {
 	if linkID == uuid.Nil {
@@ -514,10 +520,10 @@ func (s *Store) UpdateAutopilot(
 	}
 	const q = `
 		UPDATE provider_chat_state
-		SET autopilot_enabled = $3, autopilot_session_id = $4, updated_at = NOW()
+		SET autopilot_enabled = $3, autopilot_session_id = NULL, updated_at = NOW()
 		WHERE link_id = $1 AND provider_chat_id = $2
 	`
-	_, err := s.pool.Exec(ctx, q, linkID, providerChatID, enabled, sessionID)
+	_, err := s.pool.Exec(ctx, q, linkID, providerChatID, enabled)
 	return err
 }
 
@@ -533,25 +539,6 @@ func (s *Store) ListByLink(ctx context.Context, linkID uuid.UUID) ([]ProviderCha
 		ORDER BY created_at DESC
 	`
 	rows, err := s.pool.Query(ctx, q, linkID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return pgx.CollectRows(rows, pgx.RowToStructByName[ProviderChatState])
-}
-
-// ListWithActiveAutopilot returns every chat-state row that has a non-null
-// autopilot_session_id, joined with its link for tenant context. Used by the
-// autopilot sweeper to poll the platform for terminal session states.
-func (s *Store) ListWithActiveAutopilot(ctx context.Context) ([]ProviderChatState, error) {
-	const q = `
-		SELECT id, link_id, provider_chat_id, moses_conversation_id,
-		       autopilot_enabled, autopilot_session_id, settings, created_at, updated_at
-		FROM provider_chat_state
-		WHERE autopilot_session_id IS NOT NULL
-		ORDER BY updated_at ASC
-	`
-	rows, err := s.pool.Query(ctx, q)
 	if err != nil {
 		return nil, err
 	}

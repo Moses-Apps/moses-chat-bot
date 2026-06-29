@@ -303,26 +303,22 @@ func TestProviderChatState(t *testing.T) {
 	conv := uuid.New()
 	require.NoError(t, store.UpdateConversationID(ctx, link.ID, "chat-1", conv))
 
-	session := uuid.New()
-	require.NoError(t, store.UpdateAutopilot(ctx, link.ID, "chat-1", &session, true))
+	// SetAutopilotEnabled (decoupled model): mirrors the per-conversation
+	// auto-approve flag locally and keeps the retired session column NULL.
+	require.NoError(t, store.SetAutopilotEnabled(ctx, link.ID, "chat-1", true))
 
 	all, err := store.ListByLink(ctx, link.ID)
 	require.NoError(t, err)
 	require.Len(t, all, 1)
 	require.True(t, all[0].AutopilotEnabled)
-	require.NotNil(t, all[0].AutopilotSessionID)
-	require.Equal(t, session, *all[0].AutopilotSessionID)
+	require.Nil(t, all[0].AutopilotSessionID, "the session column is retired (always NULL)")
 	require.NotNil(t, all[0].MosesConversationID)
 	require.Equal(t, conv, *all[0].MosesConversationID)
 
-	active, err := store.ListWithActiveAutopilot(ctx)
+	require.NoError(t, store.SetAutopilotEnabled(ctx, link.ID, "chat-1", false))
+	afterDisable, err := store.ListByLink(ctx, link.ID)
 	require.NoError(t, err)
-	require.Len(t, active, 1)
-
-	require.NoError(t, store.UpdateAutopilot(ctx, link.ID, "chat-1", nil, false))
-	active2, err := store.ListWithActiveAutopilot(ctx)
-	require.NoError(t, err)
-	require.Len(t, active2, 0)
+	require.False(t, afterDisable[0].AutopilotEnabled)
 }
 
 func TestTenantContextEnforced(t *testing.T) {
