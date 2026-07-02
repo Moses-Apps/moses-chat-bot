@@ -25,6 +25,11 @@ Tenant safety: every call is already scoped to the calling tenant by the workspa
 **Push for:**
 - Terminal deploy outcomes the user is waiting on — succeeded or failed.
 - Human-approval-required states blocking forward progress.
+- A deploy PAUSED on a human-input gate (`moses_await_deployment` returns `status: "paused"`
+  with reason `awaiting_secrets` / `awaiting_capabilities` / `awaiting_oidc` /
+  `awaiting_dependencies`): the build succeeded but an admin must act in the app's shield
+  modal before Helm runs. This is not a failure — say what is needed, not that something
+  broke.
 - Agent-pod completion for work the user explicitly kicked off.
 - Completion or failure of work launched while autopilot (per-conversation auto-approve) is on.
 - Security or license alerts (key revoked, license expiring this week, quota hit).
@@ -56,6 +61,10 @@ Telegram is a mobile messenger. The user sees these on a lock screen at the gym.
 
 ```
 **Approval needed:** CHAT-7xy2 wants to launch an execution agent. Approve in Agents → Pending Approvals.
+```
+
+```
+**Deploy paused:** my-app built fine but is waiting on the `SMTP_PASSWORD` secret. Supply it via the app's shield modal (Apps page) and it deploys automatically.
 ```
 
 **Bad:**
