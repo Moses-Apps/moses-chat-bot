@@ -7,11 +7,11 @@ For tenant admins and GlobalAdmins installing and operating moses-chat-bot.
 1. In Moses, open **Admin** → **Marketplace** (or the per-tenant Apps view if
    you've enabled the marketplace there).
 2. Find **Chat Bot Bridge** in the catalog. Verify the listing shows
-   `name: moses-chat-bot`, `version: 0.1.0`, and the pinned source commit SHA.
+   `name: moses-chat-bot`, `version: 0.2.0`, and the pinned source commit SHA.
 3. Click **Install**. Moses clones the repo at the pinned commit into
    `moses-git/marketplace/moses-chat-bot/` for your tenant, runs the validator
    (the four commands in `moses-app.config.json#validation.commands`), builds
-   both Docker images via Kaniko, and applies the Helm chart.
+   both images (Buildah), and applies the Helm chart.
 4. Wait for the deployment to go healthy in **Deployments** (typically 90-180s
    on a warm cluster). The bot exposes `/health` on both frontend (8080) and
    backend (8080).
@@ -20,8 +20,20 @@ For tenant admins and GlobalAdmins installing and operating moses-chat-bot.
    `chat_relay_links`, `chat_relay_messages`, `provider_chat_state`. Confirm
    the pod logs show `schema apply: ok`.
 
-At this point the app is running but cannot relay anything — you still need
-the Telegram bot token and the platform integration grant.
+At this point the app is running but cannot relay anything. You still need to
+grant the **admin** role (next), the platform integration grant and the
+Telegram bot token.
+
+## Who may configure the bot (the `admin` role)
+
+The app declares one role, `admin` (`access.roles` in `moses-app.config.json`).
+Connecting or disconnecting the Telegram bot requires it, and **nobody has it by
+default**: tenant admins are not implicit holders. In Moses open the app's
+access panel and grant `admin` to the people who should configure the bot. Any
+member who can open the app may link their own chat.
+
+Not even an admin can use the connection routes through an agent: those routes
+refuse workspace-tool calls.
 
 ## BotFather setup
 
@@ -87,7 +99,7 @@ The bot declares this integration in `moses-app.config.json`:
     {
       "type": "moses-platform",
       "key": "default",
-      "scopes": ["chat_relay", "workspace_push"],
+      "scopes": ["tenant:read"],
       "envMapping": {
         "apiKey": "MOSES_PLATFORM_API_KEY",
         "apiUrl": "MOSES_PLATFORM_API_URL"
@@ -100,14 +112,15 @@ The bot declares this integration in `moses-app.config.json`:
 To approve:
 
 1. Moses UI → **Admin** → **Integrations** → find the bot's pending request.
-2. Review the scopes (`chat_relay`, `workspace_push`) and approve.
+2. Review the scope (`tenant:read`; the grant exists so Moses can issue the
+   workspace-tool bearer) and approve.
 3. Moses mints a platform key, mounts it as `MOSES_PLATFORM_API_KEY` on the
    backend pod, and restarts.
 
 Until you approve:
 
-- The bot still **relays inbound** Telegram → Moses Manager (each user's own
-  API key carries that direction).
+- The bot still **relays inbound** Telegram → Moses Manager (each person's own
+  pasted API key carries that direction).
 - Moses Manager **cannot push back** to users — the workspace-tool surface
   exists but MM has no key to call it with. Outbound push silently no-ops.
 - External callers hitting `/api/v1/push/*` or `/api/v1/workspace/*` directly
@@ -129,10 +142,27 @@ internet. To prevent any external caller from spoofing
   `X-Moses-Tenant-ID` header become trustworthy; per-handler tenant binding
   checks still enforce defense-in-depth against tenant-crossing calls.
 
+The workspace tools are additionally **bound to the calling user**: the platform
+proxy sends `X-Moses-User-ID`, and the bot refuses any other user's id, hides
+other users' links, and reads only the caller's history.
+
 For local development without a platform pod, set
 `BOT_PLATFORM_AUTH_DISABLED=true` in the bot's env. Every request is then
-logged at WARN level so the misconfiguration is visible. **Never** set this
-in any cluster you do not own.
+logged at WARN level so the misconfiguration is visible. A deployed pod
+(`MOSES_DEPLOYED=1`) ignores the flag.
+
+## Operational settings
+
+Set under `env.backend` / `env.frontend` in the chart values (or the app's env
+settings). All optional.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `BOT_MESSAGE_RETENTION_DAYS` | `30` | Relay history older than this is deleted (every 6 hours). `0` keeps everything. |
+| `BOT_MAX_INBOUND_PER_MINUTE` | `20` | Model turns per chat per minute; the next message gets a "slow down" answer and costs no tokens. |
+| `BOT_ADMIN_ROLE` | `admin` | The app role that may connect Telegram. Must be declared in `access.roles`. |
+| `MOSES_CSP_MODE` (frontend) | `report-only` | `enforce` enforces the content policy (`frame-ancestors` is always enforced). |
+| `MOSES_MAX_BODY_BYTES` | `1048576` | One request-body cap for nginx and the backend (set under `globalEnv`). |
 
 ## Inbound delivery mode
 

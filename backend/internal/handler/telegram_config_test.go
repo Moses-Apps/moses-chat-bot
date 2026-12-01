@@ -14,33 +14,32 @@ import (
 
 	"moses-chat-bot/backend/internal/db"
 	"moses-chat-bot/backend/internal/handler/middleware"
-	"moses-chat-bot/backend/internal/mosesclient"
 	"moses-chat-bot/backend/internal/provider"
 	"moses-chat-bot/backend/internal/provider/telegram"
 	"moses-chat-bot/backend/internal/service/botconfig"
 )
 
-// fakeAuthValidator implements middleware.AuthValidator so RequireUser /
-// RequireTenantAdmin can be exercised without a live platform.
+// fakeAuthValidator stands in for the app gateway: it stamps the identity
+// headers the gateway would set for the viewer. role "TenantAdmin" (or a
+// global admin) maps to the app role "admin"; every other role gets none.
 type fakeAuthValidator struct {
 	userID   uuid.UUID
 	tenantID uuid.UUID
 	role     string
 	global   bool
-	err      error
 }
 
-func (f *fakeAuthValidator) GetMe(_ context.Context, _ string, _ uuid.UUID) (*mosesclient.Me, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	return &mosesclient.Me{
-		ID:            f.userID.String(),
-		IsGlobalAdmin: f.global,
-		TenantMemberships: []mosesclient.TenantMembership{
-			{TenantID: f.tenantID, Role: f.role},
-		},
-	}, nil
+func (f *fakeAuthValidator) gateway(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("X-Moses-User-ID", f.userID.String())
+		r.Header.Set("X-Moses-Tenant-ID", f.tenantID.String())
+		if f.role == "TenantAdmin" || f.global {
+			r.Header.Set("X-Moses-App-Role", "admin")
+		} else {
+			r.Header.Set("X-Moses-App-Role", "none")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // stubTelegramServer impersonates api.telegram.org for the connect path.
@@ -66,8 +65,8 @@ func stubTelegramServer(t *testing.T, getMeOK bool) *httptest.Server {
 
 // newTelegramConfigServer wires the three telegram config routes with the same
 // middleware chain main.go uses: RequireUser for /info, RequireUser +
-// RequireTenantAdmin for /connect.
-func newTelegramConfigServer(t *testing.T, validator middleware.AuthValidator, tgStub *httptest.Server) (*httptest.Server, *db.Store) {
+// RequireAdmin for /connect.
+func newTelegramConfigServer(t *testing.T, validator *fakeAuthValidator, tgStub *httptest.Server) (*httptest.Server, *db.Store) {
 	t.Helper()
 	pool := setupHandlerTestDB(t)
 	resetHandlerDB(t, pool)
@@ -90,8 +89,8 @@ func newTelegramConfigServer(t *testing.T, validator middleware.AuthValidator, t
 
 	root := http.NewServeMux()
 	root.Handle("GET /api/v1/provider/telegram/info",
-		middleware.RequireUser(validator)(cfgMux))
-	adminGated := middleware.RequireUser(validator)(middleware.RequireTenantAdmin(cfgMux))
+		validator.gateway(middleware.RequireViewer(middleware.ViewerConfig{})(cfgMux)))
+	adminGated := validator.gateway(middleware.RequireViewer(middleware.ViewerConfig{})(middleware.RequireAdmin(cfgMux)))
 	root.Handle("POST /api/v1/provider/telegram/connect", adminGated)
 	root.Handle("DELETE /api/v1/provider/telegram/connect", adminGated)
 
@@ -226,10 +225,10 @@ func TestTelegramDisconnect_NonAdmin_Forbidden(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, resp.StatusCode)
 }
 
-// TestRequireTenantAdmin_NoIdentity asserts the middleware fails closed when
+// TestRequireAdmin_NoIdentity asserts the middleware fails closed when
 // RequireUser did not run (defense in depth against a routing bug).
-func TestRequireTenantAdmin_NoIdentity(t *testing.T) {
-	h := middleware.RequireTenantAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+func TestRequireAdmin_NoIdentity(t *testing.T) {
+	h := middleware.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	rec := httptest.NewRecorder()

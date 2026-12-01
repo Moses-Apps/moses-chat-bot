@@ -130,7 +130,7 @@ func TestApplySchemaIdempotent(t *testing.T) {
 	var count int
 	err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count)
 	require.NoError(t, err)
-	require.Equal(t, 5, count, "expected 5 schema files applied")
+	require.Equal(t, 6, count, "expected 6 schema files applied")
 }
 
 func TestPendingLinkRoundTrip(t *testing.T) {
@@ -365,5 +365,69 @@ func TestApplySchemaTwice(t *testing.T) {
 
 	var count int
 	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count))
-	require.Equal(t, 5, count)
+	require.Equal(t, 6, count)
+}
+
+// The following three tests need a real Postgres (TEST_DATABASE_URL or Docker)
+// and are skipped without one.
+
+func TestMessageUniquenessIsPerLink(t *testing.T) {
+	pool := setupTestDB(t)
+	resetDB(t, pool)
+	ctx := context.Background()
+	require.NoError(t, ApplySchema(ctx, pool))
+	store := NewStore(pool)
+	tenant := uuid.New()
+	a, err := store.CreateLink(ctx, tenant, uuid.New(), "telegram", "tg-a", []byte("c"), "v1", nil)
+	require.NoError(t, err)
+	b, err := store.CreateLink(ctx, tenant, uuid.New(), "telegram", "tg-b", []byte("c"), "v1", nil)
+	require.NoError(t, err)
+	pm := "42" // Telegram ids repeat across chats
+	_, err = store.InsertMessage(ctx, a.ID, "in", &pm, nil, "from a", nil, nil)
+	require.NoError(t, err)
+	_, err = store.InsertMessage(ctx, b.ID, "in", &pm, nil, "from b", nil, nil)
+	require.NoError(t, err, "another person's message with the same provider id must be stored")
+	_, err = store.InsertMessage(ctx, a.ID, "in", &pm, nil, "dup", nil, nil)
+	require.Error(t, err, "the same link and id is still a duplicate")
+}
+
+func TestDeactivateLinkWipesTheStoredKey(t *testing.T) {
+	pool := setupTestDB(t)
+	resetDB(t, pool)
+	ctx := context.Background()
+	require.NoError(t, ApplySchema(ctx, pool))
+	store := NewStore(pool)
+	tenant := uuid.New()
+	l, err := store.CreateLink(ctx, tenant, uuid.New(), "telegram", "tg-w", []byte("ciphertext"), "v1", nil)
+	require.NoError(t, err)
+	require.NoError(t, store.DeactivateLink(ctx, tenant, l.ID, "user_unlink"))
+	got, err := store.GetLinkByID(ctx, tenant, l.ID)
+	require.NoError(t, err)
+	require.False(t, got.IsActive)
+	require.Empty(t, got.EncryptedAPIKey, "an inactive link must not keep the encrypted platform key")
+}
+
+func TestDeleteMessagesOlderThan(t *testing.T) {
+	pool := setupTestDB(t)
+	resetDB(t, pool)
+	ctx := context.Background()
+	require.NoError(t, ApplySchema(ctx, pool))
+	store := NewStore(pool)
+	tenant := uuid.New()
+	l, err := store.CreateLink(ctx, tenant, uuid.New(), "telegram", "tg-r", []byte("c"), "v1", nil)
+	require.NoError(t, err)
+	_, err = store.InsertMessage(ctx, l.ID, "in", nil, nil, "old", nil, nil)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE chat_relay_messages SET occurred_at = NOW() - interval '40 days'`)
+	require.NoError(t, err)
+	_, err = store.InsertMessage(ctx, l.ID, "in", nil, nil, "new", nil, nil)
+	require.NoError(t, err)
+
+	n, err := store.DeleteMessagesOlderThan(ctx, time.Now().AddDate(0, 0, -30))
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+	left, err := store.ListRecentByLink(ctx, l.ID, 10)
+	require.NoError(t, err)
+	require.Len(t, left, 1)
+	require.Equal(t, "new", left[0].Text)
 }

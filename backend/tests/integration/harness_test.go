@@ -199,14 +199,14 @@ type mockState struct {
 	convAutopilotStatus int
 
 	// Recorded calls (for assertions)
-	streamCalls         int
-	createConvCalls     int
-	setAutopilotCalls   int
-	deleteAPIKeyCalls   int
+	streamCalls       int
+	createConvCalls   int
+	setAutopilotCalls int
+	deleteAPIKeyCalls int
 
 	// Last request payloads
-	lastStreamConv  string
-	lastStreamMsg   string
+	lastStreamConv string
+	lastStreamMsg  string
 }
 
 // stateSnapshot is the lock-free view returned by mockState.snapshot. It
@@ -431,20 +431,20 @@ func (s *mosesBackendStub) URL() string {
 
 // Harness bundles the full system under test.
 type Harness struct {
-	Ctx           context.Context
-	Cancel        context.CancelFunc
-	Pool          *pgxpool.Pool
-	Store         *db.Store
-	Envelope      *crypto.Envelope
-	Telegram      *providertest.InMemoryProvider
-	Registry      *provider.Registry
-	Sender        *relay.Sender
-	Linker        *linker.Linker
-	Autopilot     *autopilot.Service
-	Inbound       *relay.Inbound
-	Backend       *mosesBackendStub
-	LinksHandler  *handler.Links
-	PushHandler   *handler.Push
+	Ctx          context.Context
+	Cancel       context.CancelFunc
+	Pool         *pgxpool.Pool
+	Store        *db.Store
+	Envelope     *crypto.Envelope
+	Telegram     *providertest.InMemoryProvider
+	Registry     *provider.Registry
+	Sender       *relay.Sender
+	Linker       *linker.Linker
+	Autopilot    *autopilot.Service
+	Inbound      *relay.Inbound
+	Backend      *mosesBackendStub
+	LinksHandler *handler.Links
+	PushHandler  *handler.Push
 
 	// HTTP servers (started lazily by the helper getters)
 	linksSrv *httptest.Server
@@ -466,10 +466,7 @@ func newHarness(t *testing.T) *Harness {
 
 	backend := newMosesBackendStub(t)
 
-	// linker needs a mosesclient pointed at the stub so RevokeAPIKey (best
-	// effort on /unlink) lands on the stub's DELETE handler.
-	mosesClient := mosesclient.NewClient(backend.URL(), mosesclient.BearerAuth{Token: "platform-admin"})
-	lk := linker.New(store, env, mosesClient)
+	lk := linker.New(store, env)
 
 	sender := relay.NewSender(store, registry, relay.SenderOpts{
 		// Per-link cap of 50 → enough for our tests, low enough that the
@@ -564,7 +561,6 @@ func stampIdentity(userID, tenantID uuid.UUID) func(http.Handler) http.Handler {
 			ctx := r.Context()
 			ctx = withCtx(ctx, middleware.UserIDKey, userID)
 			ctx = withCtx(ctx, middleware.TenantIDKey, tenantID)
-			ctx = withCtx(ctx, middleware.BearerKey, "test-bearer")
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

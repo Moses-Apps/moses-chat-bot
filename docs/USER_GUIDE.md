@@ -9,8 +9,9 @@ Prerequisites:
 - Your Moses tenant has **Chat Bot Bridge** installed. If you can't find it in
   the Apps grid, ask your tenant admin to install it
   ([Admin Guide](./ADMIN_GUIDE.md)).
-- You can log in to Moses normally (the bot reuses your session to mint your
-  personal API key).
+- You can create an API key in Moses (Settings, API keys). The bot cannot create
+  one for you: Moses mints keys only for you, signed in, after you confirm your
+  password.
 - You can use AI in Moses (the `USE AI` permission, identical to the gate for
   the in-browser Moses Manager).
 - A Telegram account on your phone.
@@ -21,13 +22,19 @@ Prerequisites:
 
    ![Dashboard with no links](../screenshots/dashboard.png)
 
-2. Click **Link new chat**, pick **Telegram**.
+2. In Moses open **Settings, API keys** and create a key with the profile
+   `moses-manager-full` and the longest lifetime (90 days). Copy it: Moses shows
+   it once.
+
+3. Back in **Chat Bot Bridge** click **Link new chat**, pick **Telegram**, click
+   **Continue**, paste the key and click **Generate code**. The bot checks the key
+   with Moses and stores it encrypted; the page forgets it. A code appears with a
+   60-second countdown.
 
    ![Link new chat](../screenshots/link-new.png)
 
-3. The UI displays a 6-digit code with a 60-second countdown. The plaintext API
-   key never re-enters the page after this hop — it's encrypted at rest in the
-   bot's database.
+   When the key expires (7, 30 or 90 days) Telegram stops working until you link
+   again. To cut access earlier, revoke the key in Moses.
 
 4. On your phone, open Telegram and start a conversation with your tenant's bot
    (your admin will tell you the bot's @-handle).
@@ -52,13 +59,16 @@ On a phone-sized screen the UI compacts to a single column:
 
 ## Sending messages
 
-Once linked, the bot relays anything you type to your Moses Manager. The full
-~84-tool MM surface is available — you can ask it to read tickets, run queries,
-draft commits, kick off deployments, anything you do in the in-browser chat.
+Once linked, the bot relays anything you type to your Moses Manager, as you. You
+can ask it to read tickets, run queries, draft commits, kick off deployments,
+anything you do in the in-browser chat, except decisions Moses reserves for you
+signed in to Moses: approving a held action and switching autopilot. If Manager
+waits for an approval, approve it in Moses.
 
 ```text
 You:    What tickets are in REVIEW right now?
-Bot:    [streams MM response, then sends one or more Telegram messages]
+Bot:    [sends Manager's answer as one or more Telegram messages; later
+         answers for long-running work arrive on their own for about 20 minutes]
 ```
 
 ![Telegram chat](../screenshots/telegram-chat.png)
@@ -76,42 +86,27 @@ turns, so MM has continuity. Use `/clear` to start fresh.
 |--------|--------------|
 | `/start` | Welcome message + linking instructions. Send this once before `/link`. |
 | `/link <code>` | Complete linking using the 6-digit code from the web UI. |
-| `/unlink` | Soft-unlink: marks your link inactive but preserves history. |
+| `/unlink` | Unlink: marks your link inactive and deletes the stored key (history stays until it expires). Revoke the key in Moses too. |
 | `/help` | List commands. |
-| `/use <tenant_slug>` | For multi-tenant users, switch active tenant. |
+| `/use <tenant_slug>` | Not supported yet: it only explains how to switch. |
 | `/tickets` | Show your open tickets (calls MM with a structured prompt). |
 | `/status` | Show platform status and whether autopilot is on for this chat. |
-| `/autopilot start` | Turn auto-approve ON for this chat's Moses conversation. |
-| `/autopilot stop` | Turn auto-approve OFF for this chat. |
-| `/autopilot status` | Show whether auto-approve is on for this chat. |
+| `/autopilot status` | Show whether auto-approve is on for this chat's conversation (it is switched in Moses). |
+| `/autopilot start`, `/autopilot stop` | Explain that autopilot is switched in Moses, not from Telegram. |
 | `/clear` | Start a fresh Moses conversation (new chat row). |
-| `/dnd <duration>` | Snooze outbound pushes for N hours (e.g. `/dnd 4h`). |
+| `/dnd <duration>` | Not wired yet. |
 
 Anything that isn't a `/` command is forwarded to Moses Manager as a regular
 chat message.
 
-## Autopilot from Telegram
+## Autopilot
 
-Autopilot means **auto-approve** for this chat: when it's on, Moses Manager
-acts on its own platform actions in this conversation without pausing to ask
-you for approval each time. It does **not** launch work by itself — you tell
-Moses Manager what to build, and it plans and runs the work from inside the
-conversation. Autopilot is scoped to **this chat's conversation only**; turning
-it on here doesn't affect anyone else or your other chats.
-
-- `/autopilot start` — Turns auto-approve ON for this chat. After this, just
-  describe what you want and Moses Manager will plan it and launch the work.
-- `/autopilot stop` — Turns auto-approve OFF. Moses Manager goes back to asking
-  for your approval before acting.
-- `/autopilot status` — Tells you whether auto-approve is currently on for this
-  chat.
-
-You don't need to leave the app open or poll for anything: when work finishes,
-Moses Manager messages you here on its own (deploy succeeded, ticket done,
-approval needed).
-
-You need the platform's `CREATE AUTONOMOUS_SESSIONS` permission to use
-autopilot; the bot does not grant it.
+Autopilot means **auto-approve** for one conversation: Moses Manager acts on its
+own actions there without asking you each time. Only you, signed in to Moses,
+can switch it, on purpose: a chat message must never be able to approve actions.
+So `/autopilot start` and `/autopilot stop` only tell you that. Open the
+conversation in Moses and use its Autopilot toggle; `/autopilot status` shows
+the current state.
 
 ## Settings
 
@@ -125,7 +120,7 @@ Open **Chat Bot Bridge** → **Settings** to configure:
   pushes. Inbound (you → MM) is never suppressed.
 - **Autopilot defaults**: pre-fills the params for `/autopilot start`.
 
-**These settings are advisory.** The bot stores them per-user in your browser's
+**These settings are advisory, and not all are wired.** (Do-not-disturb is not implemented yet.) The bot stores them per-user in your browser's
 `localStorage`, and Moses Manager's chat-bot skill reads them when deciding
 what to push. They don't survive switching browsers or devices — cross-device
 sync is planned for a later release. If you reinstall your browser, you'll

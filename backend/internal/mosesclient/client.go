@@ -135,11 +135,11 @@ func (c *Client) parseError(resp *http.Response, sentinel error) error {
 		Status:   resp.StatusCode,
 		sentinel: sentinel,
 	}
-	// Parse Retry-After for 429.
-	if resp.StatusCode == http.StatusTooManyRequests {
+	// Parse Retry-After for 429 and 503, bounded.
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 		if ra := resp.Header.Get("Retry-After"); ra != "" {
-			if secs, err := strconv.Atoi(ra); err == nil {
-				apiErr.RetryAfter = secs
+			if secs, err := strconv.Atoi(strings.TrimSpace(ra)); err == nil {
+				apiErr.RetryAfter = clampRetryAfter(secs)
 			}
 		}
 	}
@@ -149,12 +149,21 @@ func (c *Client) parseError(resp *http.Response, sentinel error) error {
 	}
 	// Try the structured envelope first.
 	var env struct {
-		Error   string `json:"error"`
-		Code    string `json:"code"`
-		Message string `json:"message"`
+		Error     string `json:"error"`
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		RetrySafe *bool  `json:"retry_safe"`
+		Outcome   string `json:"outcome"`
 	}
 	if json.Unmarshal(body, &env) == nil {
 		apiErr.Code = env.Code
+		// The platform's restart answer (api/drain.go): only this exact code
+		// is called a restart, never a bare 503.
+		if resp.StatusCode == http.StatusServiceUnavailable && env.Code == "server_restarting" {
+			apiErr.restarting = true
+			apiErr.retrySafe = env.RetrySafe != nil && *env.RetrySafe && env.Outcome != "unknown"
+			apiErr.outcomeUnknown = !apiErr.retrySafe
+		}
 		if env.Error != "" {
 			apiErr.Message = env.Error
 		} else if env.Message != "" {

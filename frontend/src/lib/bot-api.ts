@@ -1,15 +1,14 @@
 // Typed wrappers around the moses-chat-bot backend (SPEC.md §4, §7).
 
-import api from './api';
+import api, { asList } from './api';
 
 export interface CreateLinkCodeRequest {
-  /** Plaintext MCP key minted via platform.createMcpKey(). */
-  apiKey: string;
   /**
-   * UUID of the freshly minted key so the bot can call DELETE /api-keys/:id
-   * on unlink. Optional; the backend validates UUID shape when present.
+   * The Moses API key the person created themselves in Moses (Settings, API
+   * keys, profile moses-manager-full) and pasted. The backend checks it against
+   * Moses and stores it encrypted; it is never kept in the browser.
    */
-  apiKeyIdHint?: string;
+  apiKey: string;
   /** Seconds the 6-digit code remains valid. Server caps at 300s. */
   expiresInSeconds: number;
 }
@@ -62,6 +61,18 @@ export interface TelegramBotInfo {
   username?: string;
 }
 
+/** Who is looking, from the identity the Moses gateway delivered to the backend. */
+export interface Viewer {
+  /** True when the viewer holds the app's admin role (may connect the Telegram bot). */
+  isAdmin: boolean;
+}
+
+/** GET /session. The browser cannot ask the Moses API: it has no session on the apps origin. */
+export async function getViewer(): Promise<Viewer> {
+  const { data } = await api.get<{ isAdmin?: boolean }>('/session');
+  return { isAdmin: Boolean(data.isAdmin) };
+}
+
 /** GET /provider/telegram/info — readable by any tenant member. */
 export async function getTelegramInfo(): Promise<TelegramBotInfo> {
   const { data } = await api.get<TelegramBotInfo>('/provider/telegram/info');
@@ -102,7 +113,7 @@ export async function pollLinkCode(code: string): Promise<PollLinkCodeResponse> 
 /** List the active links for the current user. */
 export async function listLinks(): Promise<Link[]> {
   const { data } = await api.get<{ links: Link[] } | Link[]>('/links');
-  return Array.isArray(data) ? data : data.links;
+  return asList(Array.isArray(data) ? data : data.links);
 }
 
 /**
@@ -116,7 +127,7 @@ export async function getLinkMessages(linkId: string, limit = 100): Promise<Mess
   const { data } = await api.get<{ messages: Message[] } | Message[]>('/messages', {
     params: { link_id: linkId, limit },
   });
-  return Array.isArray(data) ? data : data.messages;
+  return asList(Array.isArray(data) ? data : data.messages);
 }
 
 /** Soft-unlink (SPEC.md §12 /unlink). */
@@ -171,6 +182,6 @@ export async function searchMessages(
     { params: query },
   );
   // Accept both legacy bare-array and {messages, nextCursor?} envelopes.
-  if (Array.isArray(data)) return { messages: data };
-  return { messages: data.messages ?? [], nextCursor: data.nextCursor };
+  if (Array.isArray(data)) return { messages: asList(data) };
+  return { messages: asList(data.messages), nextCursor: data.nextCursor };
 }

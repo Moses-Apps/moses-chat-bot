@@ -43,10 +43,10 @@ func TestOpenAPISpec_ValidatesAsOpenAPI30(t *testing.T) {
 	require.True(t, ok, "paths missing or wrong type")
 
 	wantOps := map[string]string{
-		"/api/v1/push/message":                  "pushMessage",
-		"/api/v1/workspace/links":               "listLinks",
-		"/api/v1/workspace/links/{id}/notify":   "notifyLink",
-		"/api/v1/workspace/messages":            "listRecentMessages",
+		"/api/v1/push/message":                "pushMessage",
+		"/api/v1/workspace/links":             "listLinks",
+		"/api/v1/workspace/links/{id}/notify": "notifyLink",
+		"/api/v1/workspace/messages":          "listRecentMessages",
 	}
 	for path, wantOp := range wantOps {
 		raw, ok := paths[path]
@@ -77,4 +77,37 @@ func TestOpenAPISpec_ValidatesAsOpenAPI30(t *testing.T) {
 		_, ok := schemas[s]
 		require.True(t, ok, "schema %q missing", s)
 	}
+}
+
+// Every operation here is an App Tool every agent of the tenant can call. They
+// act only for the person whose chat is calling (the platform stamps the
+// calling user): the spec must not invite agents to name other people.
+func TestOpenAPISpec_DescribesCallerBoundTools(t *testing.T) {
+	var doc map[string]interface{}
+	require.NoError(t, json.Unmarshal(openapiJSON, &doc))
+
+	push := doc["components"].(map[string]interface{})["schemas"].(map[string]interface{})["PushMessageRequest"].(map[string]interface{})
+	for _, r := range push["required"].([]interface{}) {
+		require.NotEqual(t, "moses_user_id", r, "the recipient is the caller; moses_user_id is not required")
+	}
+
+	paths := doc["paths"].(map[string]interface{})
+	for _, p := range []string{"/api/v1/workspace/links", "/api/v1/workspace/messages"} {
+		get := paths[p].(map[string]interface{})["get"].(map[string]interface{})
+		require.Contains(t, strings.ToLower(get["description"].(string)), "calling user", "%s must say it is bound to the calling user", p)
+		for _, raw := range get["parameters"].([]interface{}) {
+			param := raw.(map[string]interface{})
+			if param["name"] == "moses_user_id" {
+				require.NotEqual(t, true, param["required"], "%s must not require naming a user", p)
+			}
+		}
+	}
+
+	// Only the four caller-bound operations are published: nothing that
+	// configures the bot, mints codes or reads other people's data.
+	ops := 0
+	for _, raw := range paths {
+		ops += len(raw.(map[string]interface{}))
+	}
+	require.Equal(t, 4, ops, "adding an operation publishes it to every agent: review it first")
 }

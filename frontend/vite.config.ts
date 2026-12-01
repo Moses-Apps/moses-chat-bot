@@ -1,13 +1,20 @@
 import path from 'node:path';
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
+import { defineConfig } from 'vitest/config';
+import babel from '@rolldown/plugin-babel';
+import react, { reactCompilerPreset } from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    tailwindcss(),
+    react(),
+    // React Compiler: auto-memoizes; no manual useMemo/useCallback/React.memo needed.
+    babel({ presets: [reactCompilerPreset()] }),
+  ],
   base: './',
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, 'src'),
+      '@': path.resolve(import.meta.dirname, 'src'),
     },
   },
   build: {
@@ -27,9 +34,8 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
-    // Playwright specs live under e2e/ and are run by `npm run e2e`. Exclude
-    // them from vitest so the unit/component runner doesn't try to load
-    // @playwright/test as a vitest target.
+    // Playwright specs live under e2e/ and are run by `npm run e2e`.
     exclude: ['node_modules', 'dist', 'e2e/**'],
+    maxWorkers: 2,
   },
 });

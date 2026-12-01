@@ -145,7 +145,7 @@ func newHandlerServerSharing(t *testing.T, _ *httptest.Server, userID, tenantID 
 	pool := setupHandlerTestDB(t)
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := linker.New(store, env, nil)
+	l := linker.New(store, env)
 
 	links := NewLinks(l, store)
 	protected := http.NewServeMux()

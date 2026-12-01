@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -141,6 +142,29 @@ type InboundOpts struct {
 	// Logger is required for diagnostics. main passes a configured
 	// slog.Logger; tests may pass slog.New(slog.NewTextHandler(io.Discard, nil)).
 	Logger *slog.Logger
+
+	// StartAttempts bounds how often a turn start refused with a retry-safe
+	// platform restart answer is repeated. Default 4.
+	StartAttempts int
+
+	// MaxPollBackoff caps the growing wait between failing conversation
+	// polls. Default 30s.
+	MaxPollBackoff time.Duration
+
+	// FollowUpWindow is how long the relay keeps watching a conversation for
+	// later answers (long work, hand-offs) after a turn. Default 20 minutes.
+	FollowUpWindow time.Duration
+
+	// MaxInboundPerMinute caps model turns per link (BYOK tokens are the
+	// user's money; one chat must not drain them). Default 20.
+	MaxInboundPerMinute int
+
+	// Sleep waits d or until ctx ends. Default: a real timer. Tests inject a
+	// recorder so nothing depends on wall-clock time.
+	Sleep func(ctx context.Context, d time.Duration) error
+
+	// Now is the clock for the inbound rate cap. Default time.Now.
+	Now func() time.Time
 }
 
 // Inbound is the inbound dispatch service.
@@ -157,6 +181,19 @@ type Inbound struct {
 	// Manager turn reply from the conversation. Defaulted in NewInbound.
 	PollInterval time.Duration
 	PollTimeout  time.Duration
+
+	StartAttempts       int
+	MaxPollBackoff      time.Duration
+	FollowUpWindow      time.Duration
+	MaxInboundPerMinute int
+	Sleep               func(ctx context.Context, d time.Duration) error
+	Now                 func() time.Time
+
+	limiter *inboundLimiter
+
+	followMu sync.Mutex
+	follows  map[string]*followUp
+	bgCtx    context.Context
 
 	// Autopilot is optional — when nil the /autopilot command surface
 	// degrades to a "not configured" reply. main.go wires this; tests
@@ -187,17 +224,67 @@ func NewInbound(
 	if pollTimeout <= 0 {
 		pollTimeout = defaultPollTimeout
 	}
-	return &Inbound{
-		Store:        store,
-		Sender:       sender,
-		Envelope:     env,
-		Linker:       link,
-		Registry:     registry,
-		ChatFactory:  chatFactory,
-		Logger:       logger,
-		PollInterval: pollInterval,
-		PollTimeout:  pollTimeout,
+	in := &Inbound{
+		Store:               store,
+		Sender:              sender,
+		Envelope:            env,
+		Linker:              link,
+		Registry:            registry,
+		ChatFactory:         chatFactory,
+		Logger:              logger,
+		PollInterval:        pollInterval,
+		PollTimeout:         pollTimeout,
+		StartAttempts:       orDefaultInt(opts.StartAttempts, 4),
+		MaxPollBackoff:      orDefaultDur(opts.MaxPollBackoff, 30*time.Second),
+		FollowUpWindow:      orDefaultDur(opts.FollowUpWindow, 20*time.Minute),
+		MaxInboundPerMinute: orDefaultInt(opts.MaxInboundPerMinute, 20),
+		Sleep:               opts.Sleep,
+		Now:                 opts.Now,
+		follows:             map[string]*followUp{},
+		bgCtx:               context.Background(),
 	}
+	if in.Sleep == nil {
+		in.Sleep = realSleep
+	}
+	if in.Now == nil {
+		in.Now = time.Now
+	}
+	in.limiter = newInboundLimiter()
+	return in
+}
+
+func orDefaultInt(v, d int) int {
+	if v <= 0 {
+		return d
+	}
+	return v
+}
+
+func orDefaultDur(v, d time.Duration) time.Duration {
+	if v <= 0 {
+		return d
+	}
+	return v
+}
+
+// realSleep waits d or until ctx ends.
+func realSleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// SetBackgroundContext sets the context follow-up watchers run under (the
+// app's lifetime); they must outlive the inbound call that started them.
+func (i *Inbound) SetBackgroundContext(ctx context.Context) {
+	i.followMu.Lock()
+	i.bgCtx = ctx
+	i.followMu.Unlock()
 }
 
 // HandleInbound is the core dispatch function. It is fire-and-forget from
@@ -448,29 +535,24 @@ func (i *Inbound) replyText(ctx context.Context, link *db.ChatRelayLink, text st
 	return err
 }
 
-// buildRelayPrompt wraps the user's provider-chat message with relay context
-// for Moses Manager. The relay obtains this turn's reply ITSELF — it polls
-// the conversation for the persisted assistant message and delivers it — so
-// MM should just answer normally. MM is told to use the chat-bot app's
-// `notifyLink` workspace tool ONLY for async follow-ups: progress or results
-// for work that finishes AFTER this turn ends (a deployment, an autopilot
-// run). Without the link ID, MM has no way to address the chat for those
-// later updates; without the instruction, it does not know the surface
-// exists. Using notifyLink for the immediate turn reply would post twice.
-func buildRelayPrompt(link *db.ChatRelayLink, msg provider.InboundMessage) string {
+// buildRelayPrompt wraps the person's chat message with relay context for
+// Moses Manager. The relay delivers every answer in the conversation back to
+// the chat itself (the first one and any later ones), so Manager just answers.
+//
+// It deliberately does NOT point Manager at the bot's own notifyLink App Tool:
+// a conversation the bot creates starts with no App Tools scope (the person
+// switches apps on in Moses), so the tool is not reachable from it, and a
+// promise the chat cannot keep helps nobody.
+func buildRelayPrompt(msg provider.InboundMessage) string {
 	return fmt.Sprintf(`[moses-chat-bot relay context]
-This message was relayed from a %s chat. Your reply to this turn is delivered
-back to that chat automatically — just answer normally; do NOT call a tool to
-send your immediate reply (it would post twice).
-
-If you start work that finishes AFTER this turn ends (a deployment, an
-autopilot run, any long-running task), send progress or result updates to
-this same chat later with the chat-bot app's "notifyLink" workspace tool:
-  - chat link id: %s
-  - arguments: {"id": "%s", "text": "<your update>"}
+This message was relayed from a %s chat on a phone by the Moses chat-bot app.
+Your answers in this conversation, now and later, are delivered back to that
+chat automatically: just answer normally, in short plain text, and do NOT call
+a tool to message the chat. The person cannot approve held actions from the
+chat: if something needs approval, say so and tell them to approve it in Moses.
 
 User's message:
-%s`, capitalize(msg.Provider), link.ID, link.ID, msg.Text)
+%s`, capitalize(msg.Provider), msg.Text)
 }
 
 // dispatchToMM resolves the per-chat conversation, fires a streaming Moses
@@ -484,16 +566,27 @@ User's message:
 // and runs the agentic loop in a server-side background goroutine,
 // persisting the assistant turn to the conversation when it completes.
 //
-// The relay no longer depends on MM calling the notifyLink workspace tool
-// for the basic reply (that was the model in commit 9f64861, which put a
-// human grant-approval step in the critical path of every reply and risked
-// total silence). notifyLink is now for async follow-ups only.
+// Restarts: a refusal the platform marks retry-safe (nothing ran) is retried
+// a few times with backoff; a call a restart cut (outcome unknown) is NEVER
+// resent: the person is told it may or may not have arrived.
 func (i *Inbound) dispatchToMM(
 	ctx context.Context,
 	link *db.ChatRelayLink,
 	msg provider.InboundMessage,
 	logger *slog.Logger,
 ) error {
+	if !i.limiter.allow(link.ID, i.Now(), i.MaxInboundPerMinute) {
+		logger.Warn("inbound rate cap reached", slog.Int("per_minute", i.MaxInboundPerMinute))
+		_, _ = i.Sender.SendToLink(ctx, link, provider.OutboundMessage{
+			Text: fmt.Sprintf("You're sending messages faster than I relay them (limit %d per minute). Wait a moment, then send it again.", i.MaxInboundPerMinute),
+		}, nil)
+		return nil
+	}
+
+	// A new message ends any follow-up watcher on this chat: this turn's own
+	// wait delivers its answer.
+	i.cancelFollowUp(link.ID, msg.ProviderChatID)
+
 	// Decrypt the user's API key.
 	plaintext, err := i.Envelope.Decrypt(link.TenantID, link.EncryptedAPIKey, link.EncryptionKeyID)
 	if err != nil {
@@ -547,51 +640,39 @@ func (i *Inbound) dispatchToMM(
 			return err
 		}
 		// A non-fatal baseline read failure (transient 5xx, fresh
-		// conversation 404) must not block the turn — fall back to the
+		// conversation 404) must not block the turn: fall back to the
 		// zero time and let the poller pick the first assistant message.
 		logger.Warn("baseline read failed; using zero baseline", slog.String("err", err.Error()))
 		baseline = time.Time{}
 	}
 
-	// What MM receives: the user's text wrapped with relay context.
-	relayPrompt := buildRelayPrompt(link, msg)
-
-	// Fire the streaming turn. The platform returns 200 as soon as it has
-	// accepted the turn; the agentic loop then runs in its own background
-	// goroutine and persists the assistant message on completion. A failure
-	// HERE means the turn never started, so the user gets nothing unless we
-	// tell them.
-	_, err = chatClient.StreamChatMessage(ctx, mosesclient.ChatStreamOpts{
-		Message:        relayPrompt,
+	err = i.startTurn(ctx, chatClient, mosesclient.ChatStreamOpts{
+		Message:        buildRelayPrompt(msg),
 		ConversationID: conversationID.String(),
-	})
+	}, logger)
 	if err != nil {
 		if errors.Is(err, mosesclient.ErrUnauthorized) {
 			i.handleUnauthorized(ctx, link, logger)
 			return err
 		}
 		logger.Error("start MM turn failed", slog.String("err", err.Error()))
-		_, _ = i.Sender.SendToLink(ctx, link, provider.OutboundMessage{
-			Text: "Couldn't reach Moses just now — your message wasn't delivered. Please try again in a moment.",
-		}, &conversationID)
+		_, _ = i.Sender.SendToLink(ctx, link, provider.OutboundMessage{Text: startFailureText(err)}, &conversationID)
 		return err
 	}
 	logger.Info("MM turn started; polling conversation for reply")
 
-	// Poll the conversation until the assistant reply lands or the timeout
-	// fires. The turn keeps running server-side past the timeout — only the
-	// relay's wait ends.
-	reply, err := i.pollForReply(ctx, chatClient, link, conversationID, baseline, logger)
+	reply, repliedAt, err := i.pollForReply(ctx, chatClient, link, conversationID, baseline, logger)
 	if err != nil {
 		if errors.Is(err, mosesclient.ErrUnauthorized) {
 			i.handleUnauthorized(ctx, link, logger)
 			return err
 		}
 		if errors.Is(err, errPollTimeout) {
-			logger.Warn("MM reply poll timed out")
+			logger.Warn("MM reply poll timed out; following up in the background")
 			_, _ = i.Sender.SendToLink(ctx, link, provider.OutboundMessage{
-				Text: "Moses is still working on this — I'll send the answer here as soon as it's ready.",
+				Text: "Moses is still working on this. I'll send the answer here when it's ready.",
 			}, &conversationID)
+			i.startFollowUp(link, msg.ProviderChatID, chatClient, conversationID, baseline, logger)
 			return nil
 		}
 		// Context cancellation or a persistent poll error.
@@ -604,7 +685,59 @@ func (i *Inbound) dispatchToMM(
 		return err
 	}
 	logger.Info("MM reply delivered")
+	// Later answers (a hand-off report, work that finishes after the reply)
+	// arrive as further assistant rows; keep watching for them for a while.
+	i.startFollowUp(link, msg.ProviderChatID, chatClient, conversationID, repliedAt, logger)
 	return nil
+}
+
+// startTurn fires the streaming turn. A retry-safe restart refusal (the
+// platform says nothing ran) is retried with backoff up to StartAttempts; any
+// other failure is returned at once, in particular a cut call (outcome
+// unknown) is never repeated.
+func (i *Inbound) startTurn(ctx context.Context, c PerKeyChatClient, opts mosesclient.ChatStreamOpts, logger *slog.Logger) error {
+	var err error
+	for attempt := 1; attempt <= i.StartAttempts; attempt++ {
+		if _, err = c.StreamChatMessage(ctx, opts); err == nil {
+			return nil
+		}
+		if !mosesclient.IsRetrySafe(err) || attempt == i.StartAttempts {
+			return err
+		}
+		wait := startBackoff(attempt, mosesclient.RetryAfterSeconds(err))
+		logger.Warn("platform restarting; retrying turn start",
+			slog.Int("attempt", attempt), slog.Duration("wait", wait))
+		if serr := i.Sleep(ctx, wait); serr != nil {
+			return serr
+		}
+	}
+	return err
+}
+
+// startBackoff is the platform's Retry-After when it gave one, else
+// 1s, 2s, 4s ... capped at 20s.
+func startBackoff(attempt, retryAfterSeconds int) time.Duration {
+	if retryAfterSeconds > 0 {
+		return time.Duration(retryAfterSeconds) * time.Second
+	}
+	d := time.Second << (attempt - 1)
+	if d > 20*time.Second {
+		d = 20 * time.Second
+	}
+	return d
+}
+
+// startFailureText is what the person is told when the turn could not be
+// started. It never claims "not delivered" unless the platform said nothing ran.
+func startFailureText(err error) string {
+	switch {
+	case mosesclient.OutcomeUnknown(err):
+		return "Moses restarted for an update while it was taking your message, so it may or may not have arrived. Check in Moses before sending it again."
+	case errors.Is(err, mosesclient.ErrServerRestarting):
+		return "Moses is restarting for an update and did not take your message. Please send it again in a minute."
+	default:
+		return "I couldn't reach Moses just now. Your message may not have arrived; check in Moses before sending it again."
+	}
 }
 
 // errPollTimeout is the sentinel pollForReply returns when the assistant
@@ -621,8 +754,8 @@ func (i *Inbound) latestMessageTime(
 	chatClient PerKeyChatClient,
 	conversationID uuid.UUID,
 ) (time.Time, error) {
-	// limit=1 is enough — messages come back chronologically, so a 1-row
-	// page is the single newest message.
+	// limit=1 is enough: the platform returns the most recent rows in
+	// chronological order, so a 1-row page is the single newest message.
 	msgs, err := chatClient.GetConversationMessages(ctx, conversationID, 1)
 	if err != nil {
 		if errors.Is(err, mosesclient.ErrNotFound) {
@@ -636,14 +769,36 @@ func (i *Inbound) latestMessageTime(
 	return msgs[len(msgs)-1].CreatedAt, nil
 }
 
-// pollForReply polls the conversation on PollInterval until an assistant
-// message strictly newer than baseline appears, then returns its text. It
-// returns errPollTimeout when PollTimeout elapses first, ErrUnauthorized
-// when the key is revoked mid-poll, or a context error on cancellation.
+// nextPollWait is the wait after a poll: the normal interval after a good
+// one; after a failing one it doubles up to max, and never undercuts the
+// platform's Retry-After.
+func nextPollWait(prev, interval, max time.Duration, err error) time.Duration {
+	if err == nil {
+		return interval
+	}
+	next := prev * 2
+	if next < interval {
+		next = interval
+	}
+	if next > max {
+		next = max
+	}
+	if ra := time.Duration(mosesclient.RetryAfterSeconds(err)) * time.Second; ra > next {
+		next = ra
+	}
+	return next
+}
+
+// pollForReply polls the conversation until a real assistant message strictly
+// newer than baseline appears, then returns its text and time. It returns
+// errPollTimeout when PollTimeout elapses first, ErrUnauthorized when the key
+// is revoked mid-poll, or a context error on cancellation.
 //
-// Transient poll errors (5xx, network blips) are logged and retried — a
-// single bad GET must not abandon a turn whose reply may already be on the
-// way. Only a revoked key or context cancellation stops the loop early.
+// Transient poll errors (5xx, a restarting platform, network blips) are
+// logged and retried with growing, capped waits: a single bad GET must not
+// abandon a turn whose reply may already be on the way, and a restarting
+// platform must not be hammered. Only a revoked key or cancellation stops the
+// loop early.
 func (i *Inbound) pollForReply(
 	ctx context.Context,
 	chatClient PerKeyChatClient,
@@ -651,61 +806,174 @@ func (i *Inbound) pollForReply(
 	conversationID uuid.UUID,
 	baseline time.Time,
 	logger *slog.Logger,
-) (string, error) {
+) (string, time.Time, error) {
 	pollCtx, cancel := context.WithTimeout(ctx, i.PollTimeout)
 	defer cancel()
 
-	ticker := time.NewTicker(i.PollInterval)
-	defer ticker.Stop()
-
+	wait := i.PollInterval
 	for {
-		// Check immediately on entry and then once per tick — the turn is
-		// already running, and a fast reply should not wait a full interval.
 		msgs, err := chatClient.GetConversationMessages(pollCtx, conversationID, 50)
 		if err != nil {
 			if errors.Is(err, mosesclient.ErrUnauthorized) {
-				return "", err
+				return "", time.Time{}, err
 			}
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				// Distinguish "our poll timeout" from the parent context.
 				if ctx.Err() == nil {
-					return "", errPollTimeout
+					return "", time.Time{}, errPollTimeout
 				}
-				return "", ctx.Err()
+				return "", time.Time{}, ctx.Err()
 			}
-			logger.Warn("conversation poll error; retrying", slog.String("err", err.Error()))
-		} else if reply, ok := newestAssistantAfter(msgs, baseline); ok {
-			return reply, nil
+			logger.Warn("conversation poll error; backing off", slog.String("err", err.Error()))
+		} else if replies := assistantRepliesAfter(msgs, baseline); len(replies) > 0 {
+			last := replies[len(replies)-1]
+			return last.Content, last.CreatedAt, nil
 		}
 
-		select {
-		case <-pollCtx.Done():
+		wait = nextPollWait(wait, i.PollInterval, i.MaxPollBackoff, err)
+		if serr := i.Sleep(pollCtx, wait); serr != nil {
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				return "", time.Time{}, ctx.Err()
 			}
-			return "", errPollTimeout
-		case <-ticker.C:
+			return "", time.Time{}, errPollTimeout
 		}
 	}
 }
 
-// newestAssistantAfter scans a chronologically-ordered message slice and
-// returns the text of the newest assistant message strictly newer than
-// baseline. ok is false when no such message exists.
-func newestAssistantAfter(msgs []mosesclient.ChatMessage, baseline time.Time) (string, bool) {
-	for idx := len(msgs) - 1; idx >= 0; idx-- {
-		m := msgs[idx]
-		if m.Role != "assistant" {
+// isPlatformNotice reports whether the PLATFORM wrote the row (a status
+// notice, a relayed hand-off update): role system, or an assistant row that
+// carries metadata.source. Real assistant answers carry no metadata.source.
+// Mirrors the platform's ChatMessage.IsPlatformNotice.
+func isPlatformNotice(m mosesclient.ChatMessage) bool {
+	if m.Role == "system" {
+		return true
+	}
+	if m.Role != "assistant" || len(m.Metadata) == 0 {
+		return false
+	}
+	var meta struct {
+		Source string `json:"source"`
+	}
+	if json.Unmarshal(m.Metadata, &meta) != nil {
+		return false
+	}
+	return strings.TrimSpace(meta.Source) != ""
+}
+
+// assistantRepliesAfter returns, in order, the real assistant answers strictly
+// newer than baseline.
+func assistantRepliesAfter(msgs []mosesclient.ChatMessage, baseline time.Time) []mosesclient.ChatMessage {
+	var out []mosesclient.ChatMessage
+	for _, m := range msgs {
+		if m.Role != "assistant" || isPlatformNotice(m) || !m.CreatedAt.After(baseline) {
 			continue
 		}
-		if m.CreatedAt.After(baseline) {
-			return m.Content, true
-		}
-		// Older than the baseline — and everything before it is older
-		// still, so no qualifying assistant message exists.
+		out = append(out, m)
+	}
+	return out
+}
+
+// newestAssistantAfter returns the text of the newest real assistant answer
+// strictly newer than baseline. ok is false when there is none.
+func newestAssistantAfter(msgs []mosesclient.ChatMessage, baseline time.Time) (string, bool) {
+	replies := assistantRepliesAfter(msgs, baseline)
+	if len(replies) == 0 {
 		return "", false
 	}
-	return "", false
+	return replies[len(replies)-1].Content, true
+}
+
+// followUp is one running watcher; the pointer identifies it in the map.
+type followUp struct{ cancel context.CancelFunc }
+
+func followKey(linkID uuid.UUID, chatID string) string { return linkID.String() + "|" + chatID }
+
+func (i *Inbound) cancelFollowUp(linkID uuid.UUID, chatID string) {
+	i.followMu.Lock()
+	defer i.followMu.Unlock()
+	if f, ok := i.follows[followKey(linkID, chatID)]; ok {
+		f.cancel()
+		delete(i.follows, followKey(linkID, chatID))
+	}
+}
+
+// StopFollowUps ends every follow-up watcher (shutdown, tests).
+func (i *Inbound) StopFollowUps() {
+	i.followMu.Lock()
+	defer i.followMu.Unlock()
+	for k, f := range i.follows {
+		f.cancel()
+		delete(i.follows, k)
+	}
+}
+
+// startFollowUp watches the conversation for later assistant answers for
+// FollowUpWindow and delivers each once. One watcher per chat; it ends when
+// the window closes, a newer message arrives, or the key is revoked.
+func (i *Inbound) startFollowUp(
+	link *db.ChatRelayLink,
+	chatID string,
+	chatClient PerKeyChatClient,
+	conversationID uuid.UUID,
+	after time.Time,
+	logger *slog.Logger,
+) {
+	i.followMu.Lock()
+	base := i.bgCtx
+	ctx, cancel := context.WithTimeout(base, i.FollowUpWindow)
+	key := followKey(link.ID, chatID)
+	if prev, ok := i.follows[key]; ok {
+		prev.cancel()
+	}
+	me := &followUp{cancel: cancel}
+	i.follows[key] = me
+	i.followMu.Unlock()
+
+	linkCopy := *link
+	go func() {
+		defer func() {
+			cancel()
+			i.followMu.Lock()
+			// Only forget the entry if it is still ours.
+			if cur, ok := i.follows[key]; ok && cur == me {
+				delete(i.follows, key)
+			}
+			i.followMu.Unlock()
+		}()
+		baseline := after
+		wait := followUpInterval(i.PollInterval)
+		for {
+			msgs, err := chatClient.GetConversationMessages(ctx, conversationID, 50)
+			if err != nil {
+				if errors.Is(err, mosesclient.ErrUnauthorized) {
+					i.handleUnauthorized(ctx, &linkCopy, logger)
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				logger.Warn("follow-up poll error; backing off", slog.String("err", err.Error()))
+			} else {
+				for _, m := range assistantRepliesAfter(msgs, baseline) {
+					if _, serr := i.Sender.SendToLink(ctx, &linkCopy, provider.OutboundMessage{Text: m.Content}, &conversationID); serr != nil {
+						logger.Warn("follow-up delivery failed", slog.String("err", serr.Error()))
+					}
+					baseline = m.CreatedAt
+				}
+			}
+			wait = nextPollWait(wait, followUpInterval(i.PollInterval), i.MaxPollBackoff, err)
+			if serr := i.Sleep(ctx, wait); serr != nil {
+				return
+			}
+		}
+	}()
+}
+
+// followUpInterval is slower than the live poll: nobody is waiting on it.
+func followUpInterval(poll time.Duration) time.Duration {
+	if d := poll * 5; d > poll {
+		return d
+	}
+	return poll
 }
 
 // handleUnauthorized marks the link inactive and tells the user to relink.
@@ -778,6 +1046,7 @@ func helpText() string {
 		"/link <code> — link this chat to your Moses account",
 		"/unlink — disconnect this chat from Moses",
 		"/clear — start a fresh Moses conversation",
+		"/autopilot status — whether autopilot is on (it is switched in Moses)",
 		"/tickets — list your open tickets (via Moses Manager)",
 		"/status — show workspace status",
 		"/help — show this list",

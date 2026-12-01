@@ -1,97 +1,44 @@
-// Verifies the request interceptor stamps X-Requested-With when the document
-// is loaded inside an iframe (window.self !== window.top).
+import { describe, it, expect, vi } from 'vitest';
+import axios from 'axios';
+import { asList, attachInterceptors } from './api';
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import axios, { AxiosHeaders } from 'axios';
-import { attachInterceptors } from './api';
-
-describe('api interceptors', () => {
-  const originalTop = window.top;
-
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  afterEach(() => {
-    Object.defineProperty(window, 'top', {
-      value: originalTop,
-      configurable: true,
-    });
-  });
-
-  function fakeIframe(): void {
-    // window.self !== window.top → embedded.
-    Object.defineProperty(window, 'top', {
-      value: { fake: true } as unknown as Window,
-      configurable: true,
-    });
-  }
-
-  it('sets X-Requested-With=moses-iframe when embedded', async () => {
-    fakeIframe();
-    const instance = axios.create();
-    attachInterceptors(instance);
-
-    // Resolve the request synchronously via the adapter so we observe the
-    // headers the interceptor produced without making a network call.
-    instance.defaults.adapter = vi.fn(async (config) => ({
-      data: {},
-      status: 200,
-      statusText: 'OK',
-      headers: {},
-      config,
-    }));
-
-    const response = await instance.get('/anything');
-    const headers = response.config.headers;
-    const value =
-      headers instanceof AxiosHeaders
-        ? headers.get('X-Requested-With')
-        : (headers as Record<string, string>)['X-Requested-With'];
-    expect(value).toBe('moses-iframe');
-  });
-
-  it('does NOT set X-Requested-With outside an iframe', async () => {
-    // window.self === window.top in jsdom by default.
-    const instance = axios.create();
-    attachInterceptors(instance);
-    instance.defaults.adapter = vi.fn(async (config) => ({
-      data: {},
-      status: 200,
-      statusText: 'OK',
-      headers: {},
-      config,
-    }));
-
-    const response = await instance.get('/anything');
-    const headers = response.config.headers;
-    const value =
-      headers instanceof AxiosHeaders
-        ? headers.get('X-Requested-With')
-        : (headers as Record<string, string>)['X-Requested-With'];
-    expect(value).toBeFalsy();
-  });
-
-  it('normalizes errors into {status, code, message}', async () => {
-    const instance = axios.create();
-    attachInterceptors(instance);
-    instance.defaults.adapter = vi.fn(async () => {
-      throw Object.assign(new Error('boom'), {
-        isAxiosError: true,
-        response: {
-          status: 418,
-          data: { code: 'teapot', message: 'I am a teapot' },
+describe('api transport', () => {
+  it('shapes failures as { status, code, message } from the backend error body', async () => {
+    const instance = attachInterceptors(axios.create());
+    instance.defaults.adapter = vi.fn(async (config) =>
+      Promise.reject(
+        Object.assign(new axios.AxiosError('boom', 'ERR_BAD_REQUEST', config, {}, {
+          status: 403,
+          statusText: 'Forbidden',
           headers: {},
-          statusText: 'Teapot',
-          config: {} as never,
-        },
-      });
-    });
-
+          config,
+          data: { error: 'ask an admin', code: 'admin_role_required' },
+        })),
+      ),
+    );
     await expect(instance.get('/x')).rejects.toMatchObject({
-      status: 418,
-      code: 'teapot',
-      message: 'I am a teapot',
+      status: 403,
+      code: 'admin_role_required',
+      message: 'ask an admin',
     });
+  });
+
+  it('sends no credentials, cookies, CSRF or iframe-marker headers', async () => {
+    const instance = attachInterceptors(axios.create());
+    let seen: Record<string, unknown> = {};
+    instance.defaults.adapter = vi.fn(async (config) => {
+      seen = { creds: config.withCredentials, headers: { ...config.headers.toJSON() } };
+      return { data: {}, status: 200, statusText: 'OK', headers: {}, config };
+    });
+    await instance.post('/x', {});
+    expect(seen.creds).toBeUndefined();
+    expect(Object.keys(seen.headers as object).map((k) => k.toLowerCase())).not.toContain('x-csrf-token');
+    expect(Object.keys(seen.headers as object).map((k) => k.toLowerCase())).not.toContain('x-requested-with');
+  });
+
+  it('asList turns a Go nil slice (null) into an empty list', () => {
+    expect(asList(null)).toEqual([]);
+    expect(asList(undefined)).toEqual([]);
+    expect(asList([1, 2])).toEqual([1, 2]);
   });
 });

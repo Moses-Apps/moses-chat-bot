@@ -29,14 +29,14 @@ import (
 type inboundFake struct {
 	mu sync.Mutex
 
-	linkByProviderUser map[string]*db.ChatRelayLink // key = provider|providerUserID
-	dedup              map[string]bool              // key = linkID|providerMessageID
+	linkByProviderUser map[string]*db.ChatRelayLink     // key = provider|providerUserID
+	dedup              map[string]bool                  // key = linkID|providerMessageID
 	chatState          map[string]*db.ProviderChatState // key = linkID|providerChatID
 	deactivated        map[uuid.UUID]string             // linkID -> reason
 	messages           []insertedRow
 
-	getOrCreateErr   error
-	deactivateErr    error
+	getOrCreateErr error
+	deactivateErr  error
 }
 
 func newInboundFake() *inboundFake {
@@ -216,6 +216,14 @@ type fakeChatClient struct {
 	// return getMsgErr (transient-error simulation); 0 = never.
 	getMsgErrUntil int
 	getMsgErr      error
+
+	// streamErrs are returned by successive StreamChatMessage calls before
+	// streamErr applies (nil entries mean "succeed").
+	streamErrs []error
+	// lateReply is appended as a real assistant message once
+	// GetConversationMessages has been called lateAfterPolls times.
+	lateReply      string
+	lateAfterPolls int
 }
 
 func (c *fakeChatClient) CreateConversation(_ context.Context, _ mosesclient.CreateConversationOpts) (*mosesclient.Conversation, error) {
@@ -234,7 +242,13 @@ func (c *fakeChatClient) StreamChatMessage(_ context.Context, opts mosesclient.C
 	c.streamCalls++
 	c.lastConvID = opts.ConversationID
 	c.lastStreamMsg = opts.Message
-	if c.streamErr != nil {
+	if len(c.streamErrs) > 0 {
+		e := c.streamErrs[0]
+		c.streamErrs = c.streamErrs[1:]
+		if e != nil {
+			return nil, e
+		}
+	} else if c.streamErr != nil {
 		return nil, c.streamErr
 	}
 	if c.streamReply != "" {
@@ -252,6 +266,13 @@ func (c *fakeChatClient) GetConversationMessages(_ context.Context, _ uuid.UUID,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.getMsgCalls++
+	if c.lateReply != "" && c.getMsgCalls > c.lateAfterPolls {
+		c.messages = append(c.messages, mosesclient.ChatMessage{
+			ID: uuid.New(), Role: "assistant", Content: c.lateReply,
+			CreatedAt: time.Now().Add(time.Hour),
+		})
+		c.lateReply = ""
+	}
 	if c.getMsgErr != nil && c.getMsgCalls <= c.getMsgErrUntil {
 		return nil, c.getMsgErr
 	}
@@ -332,6 +353,7 @@ func newFixture(t *testing.T) *inboundFixture {
 			PollTimeout:  200 * time.Millisecond,
 		},
 	)
+	t.Cleanup(relay.StopFollowUps)
 	return &inboundFixture{
 		store: store, sender: sender, tg: tg, relay: relay, chat: chat,
 	}
@@ -565,6 +587,7 @@ func TestHandleInbound_RegularMessage_PollTimeout(t *testing.T) {
 	sent := fx.tg.Snapshot()
 	require.Len(t, sent, 1, "timeout must still produce a user-facing message")
 	assert.Contains(t, sent[0].Msg.Text, "still working")
+	fx.relay.StopFollowUps()
 }
 
 // TestHandleInbound_RegularMessage_PollSurvivesTransientError pins that a
@@ -650,19 +673,16 @@ func init() {
 	_ = errors.New("force import")
 }
 
-// TestBuildRelayPrompt pins the relay-context contract: Moses Manager must
-// receive the user's text, the chat link id, and the split instruction —
-// answer the turn normally (the relay delivers that reply itself by polling
-// the conversation), and use notifyLink ONLY for async follow-ups.
+// TestBuildRelayPrompt pins the relay-context contract: Moses Manager receives
+// the person's text and is told its answers (now and later) reach the chat on
+// their own, so it must not call a tool to message the chat.
 func TestBuildRelayPrompt(t *testing.T) {
-	link := &db.ChatRelayLink{ID: uuid.New()}
 	msg := provider.InboundMessage{Provider: "telegram", Text: "deploy my app please"}
 
-	got := buildRelayPrompt(link, msg)
+	got := buildRelayPrompt(msg)
 
 	assert.Contains(t, got, "deploy my app please", "user's actual text must be relayed")
-	assert.Contains(t, got, link.ID.String(), "MM must know which chat (link id) to address for follow-ups")
-	assert.Contains(t, got, "notifyLink", "MM must be pointed at the notifyLink workspace tool for async follow-ups")
-	assert.Contains(t, got, "automatically", "MM must be told the turn reply is delivered automatically")
+	assert.Contains(t, got, "automatically", "MM must be told answers are delivered automatically")
 	assert.Contains(t, got, "Telegram", "provider name should be surfaced, capitalized")
+	assert.Contains(t, got, "approve it in Moses", "MM must know the phone cannot approve held actions")
 }

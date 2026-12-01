@@ -1,5 +1,15 @@
 # moses-chat-bot — Specification
 
+> **Revision note (0.2.0).** This is the original design. Where it differs from
+> the code, the code and [README.md](./README.md) win. Superseded: section 4
+> (the browser mints the key with the platform; now the person pastes a key they
+> created in Moses), section 8 (platform gap close; never needed: keys are
+> minted by the person), the `/autopilot start|stop` commands, the `mosesproxy`
+> and iframe SDK usage, and the tenant-wide workspace listings (now bound to the
+> calling user). Added: retention, per-chat cap, restart handling, the `admin`
+> app role.
+
+
 > **Status**: Spec v1 (pending review). Last updated 2026-05-19.
 > **Scope**: Self-contained Moses app that relays Moses-Manager chats between mobile chat providers (Telegram first; Discord/Slack later) and a user's authenticated Moses session, plus exposes an OpenAPI surface so Moses Manager can push completion / status messages back to the user's chat.
 

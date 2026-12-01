@@ -20,13 +20,13 @@ backend-vet:
 	cd backend && go vet ./...
 
 frontend-install:
-	cd frontend && npm install
+	cd frontend && npm ci
 
 frontend-build: frontend-install
 	cd frontend && npm run build
 
 frontend-test: frontend-install
-	cd frontend && npm test -- --run
+	cd frontend && npm test
 
 frontend-lint: frontend-install
 	cd frontend && npm run lint
@@ -42,7 +42,7 @@ ci-test:
 	cd backend && go build ./...
 	cd frontend && npm ci
 	cd frontend && npm run lint
-	cd frontend && npm test -- --run
+	cd frontend && npm test
 	cd frontend && npm run build
 
 # Run pre-commit hooks across the whole tree. Prints install hint if absent.

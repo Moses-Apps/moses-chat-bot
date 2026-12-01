@@ -10,7 +10,7 @@
 // (autopilot-decouple) The old "autopilot defaults" (max-concurrent / timeout)
 // were tied to the removed tenant-singleton session model and were never sent
 // to the backend — they are gone. Autopilot is now a per-conversation
-// auto-approve flag toggled in Telegram via /autopilot start|stop.
+// auto-approve flag a person switches in Moses (not from Telegram).
 
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';

@@ -108,33 +108,6 @@ func (e autopilotEnvelope) value() bool {
 	return false
 }
 
-// SetConversationAutopilot flips the per-conversation autopilot (auto-approve)
-// flag via PATCH /api/v1/chat/conversations/:id/autopilot. This is the
-// decoupled-autopilot model (autopilot scoped per MM conversation, not per
-// tenant): when ON, Moses Manager's own platform MCP calls in this
-// conversation are auto-approved. It launches nothing on its own.
-//
-// Returns the persisted flag so callers can mirror it locally without a
-// follow-up GET. RBAC: USE AI on the moses-backend side. A revoked key
-// surfaces as ErrUnauthorized; a missing conversation as ErrNotFound.
-func (c *Client) SetConversationAutopilot(ctx context.Context, conversationID uuid.UUID, enabled bool) (bool, error) {
-	body := struct {
-		Enabled bool `json:"enabled"`
-	}{Enabled: enabled}
-	req, err := c.newRequest(ctx, http.MethodPatch, "/api/v1/chat/conversations/"+conversationID.String()+"/autopilot", body)
-	if err != nil {
-		return false, err
-	}
-	var env autopilotEnvelope
-	if err := c.doJSON(req, &env); err != nil {
-		return false, err
-	}
-	return env.value(), nil
-}
-
-// GetConversationAutopilot reads the current per-conversation autopilot
-// (auto-approve) flag via GET /api/v1/chat/conversations/:id. ErrNotFound
-// means the conversation no longer exists on the platform — callers treat
 // that as "autopilot off" and clear local bookkeeping.
 func (c *Client) GetConversationAutopilot(ctx context.Context, conversationID uuid.UUID) (bool, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, "/api/v1/chat/conversations/"+conversationID.String(), nil)
@@ -147,7 +120,3 @@ func (c *Client) GetConversationAutopilot(ctx context.Context, conversationID uu
 	}
 	return env.value(), nil
 }
-
-// isNotFound is a small helper that lets HTTP methods collapse a 404
-// to nil without leaking the sentinel-check pattern.
-func isNotFound(err error) bool { return errors.Is(err, ErrNotFound) }

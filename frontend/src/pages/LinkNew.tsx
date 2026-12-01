@@ -1,38 +1,31 @@
 // LinkNew — honest, bot-aware linking flow (moses-chat-bot-qcq).
 //
-// Before any code is minted the page checks GET /provider/telegram/info:
-//   - configured=false → an honest "no bot connected yet" card. If the viewer
-//     is a tenant admin it links to the in-app Connect wizard; otherwise it
-//     tells them to ask their admin. NO fabricated @moses_<tenant>_bot handle.
-//   - configured=true  → the original mint → code → poll flow, and the claim
-//     instructions show the REAL @username returned by the backend.
+// Before anything else the page checks GET /provider/telegram/info:
+//   - configured=false → an honest "no bot connected yet" card. A viewer who
+//     holds the app's admin role gets a link to the in-app Connect wizard;
+//     anyone else is told to ask an administrator. NO fabricated bot handle.
+//   - configured=true  → pick provider → paste your Moses key → code → claim.
 //
-// Steps once a bot is connected:
-//   1. pick provider (Telegram only enabled in v1)
-//   2. generate code → mint platform key → POST /links/codes
-//   3. show code + countdown + poll until completion or expiry
-//   4. success → redirect to /links/:id
+// Why the person pastes a key: this app runs on its own origin with no Moses
+// session, and Moses mints API keys only for a signed-in person after a
+// password confirmation, so the app cannot create one. The person creates it in
+// Moses (Settings, API keys) and pastes it here; the BACKEND checks it with
+// Moses and stores it encrypted.
 //
-// Security:
-//   - The plaintext MCP key returned by createMcpKey() lives ONLY in this
-//     component's closure (a useRef). It's wiped the moment createLinkCode()
-//     resolves. It never enters Zustand, never enters localStorage, never
-//     appears in JSX.
-//   - The platform key UUID (keyId) is retained so we can revoke on expiry /
-//     cancel — that one is non-sensitive.
+// Security: the pasted key lives only in this component's input state, is sent
+// once to the bot backend, and is cleared the moment that call resolves (or
+// fails). It never enters Zustand, localStorage, logs or the DOM afterwards.
 
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useState, type ReactElement } from 'react';
 import { Link as RouterLink, useNavigate } from 'react-router-dom';
 
 import BentoCard from '@/components/layout/BentoCard';
 import ProviderPicker from '@/components/links/ProviderPicker';
 import CodeDisplay from '@/components/links/CodeDisplay';
 import CountdownTimer from '@/components/links/CountdownTimer';
-import { createMcpKey, revokeMcpKey, getViewer } from '@/lib/platform';
-import { createLinkCode, pollLinkCode, getTelegramInfo } from '@/lib/bot-api';
+import { createLinkCode, pollLinkCode, getTelegramInfo, getViewer } from '@/lib/bot-api';
 import type { ApiError } from '@/lib/api';
 
-const KEY_TTL_DAYS = 90;
 const CODE_TTL_SECONDS = 60;
 const POLL_INTERVAL_MS = 2000;
 
@@ -40,6 +33,7 @@ type Step =
   | 'loading'
   | 'not-connected'
   | 'pick'
+  | 'key'
   | 'generating'
   | 'code'
   | 'expired'
@@ -48,7 +42,6 @@ type Step =
 interface CodeState {
   code: string;
   expiresAt: string;
-  keyId: string;
 }
 
 function toApiError(err: unknown): ApiError {
@@ -62,12 +55,6 @@ function toApiError(err: unknown): ApiError {
   };
 }
 
-function plus90DaysIso(): string {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() + KEY_TTL_DAYS);
-  return d.toISOString();
-}
-
 export default function LinkNew(): ReactElement {
   const navigate = useNavigate();
   const [provider, setProvider] = useState<string>('telegram');
@@ -75,16 +62,13 @@ export default function LinkNew(): ReactElement {
   const [codeState, setCodeState] = useState<CodeState | null>(null);
   const [linkId, setLinkId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The key the person pasted. Cleared as soon as the backend has answered.
+  const [pastedKey, setPastedKey] = useState('');
 
   // The real bot @username (set once the info call resolves configured=true).
   const [botUsername, setBotUsername] = useState<string>('');
-  // Whether the viewer may reach the admin Connect wizard.
+  // Whether the viewer holds the admin role (reaches the Connect wizard).
   const [viewerIsAdmin, setViewerIsAdmin] = useState<boolean>(false);
-
-  // The plaintext MCP key briefly held between createMcpKey() and
-  // createLinkCode(). Stored in a ref so it never enters React state.
-  const plaintextKeyRef = useRef<string | null>(null);
-  const keyConsumedRef = useRef(false);
 
   // On mount: fetch the tenant's bot status. configured drives the first step.
   const loadInfo = useCallback(async () => {
@@ -97,10 +81,10 @@ export default function LinkNew(): ReactElement {
         setStep('pick');
         return;
       }
-      // Not connected — find out if the viewer can fix it themselves.
+      // Not connected: find out if the viewer can fix it themselves.
       try {
         const viewer = await getViewer();
-        setViewerIsAdmin(viewer.isTenantAdmin);
+        setViewerIsAdmin(viewer.isAdmin);
       } catch {
         setViewerIsAdmin(false);
       }
@@ -115,61 +99,32 @@ export default function LinkNew(): ReactElement {
     void loadInfo();
   }, [loadInfo]);
 
-  const cancelGeneration = useCallback(async () => {
-    plaintextKeyRef.current = null;
-    const keyId = codeState?.keyId;
+  const cancelGeneration = useCallback(() => {
     setCodeState(null);
     setError(null);
     setStep('pick');
-    if (keyId && !keyConsumedRef.current) {
-      try {
-        await revokeMcpKey(keyId);
-      } catch {
-        // Best-effort cleanup; the key will TTL out on its own.
-      }
-    }
-    keyConsumedRef.current = false;
-  }, [codeState]);
+  }, []);
 
   const generateCode = useCallback(async () => {
+    const key = pastedKey.trim();
+    if (!key) {
+      setError('Paste the key you created in Moses.');
+      return;
+    }
     setError(null);
     setStep('generating');
-    keyConsumedRef.current = false;
-    let keyId = '';
     try {
-      const key = await createMcpKey({
-        name: `telegram:bot:${crypto.randomUUID()}`,
-        profile: 'moses-manager-full',
-        expiresAt: plus90DaysIso(),
-      });
-      keyId = key.keyId;
-      plaintextKeyRef.current = key.key;
-
-      const codeResult = await createLinkCode({
-        apiKey: key.key,
-        apiKeyIdHint: key.keyId,
-        expiresInSeconds: CODE_TTL_SECONDS,
-      });
-
-      // The plaintext key has done its job: the bot has stored it encrypted.
-      plaintextKeyRef.current = null;
-
-      setCodeState({ code: codeResult.code, expiresAt: codeResult.expiresAt, keyId });
+      const codeResult = await createLinkCode({ apiKey: key, expiresInSeconds: CODE_TTL_SECONDS });
+      // The bot has checked the key with Moses and stored it encrypted.
+      setPastedKey('');
+      setCodeState({ code: codeResult.code, expiresAt: codeResult.expiresAt });
       setStep('code');
     } catch (err) {
-      const apiErr = toApiError(err);
-      plaintextKeyRef.current = null;
-      if (keyId) {
-        try {
-          await revokeMcpKey(keyId);
-        } catch {
-          /* best-effort */
-        }
-      }
-      setError(apiErr.message || 'Could not generate a code. Try again.');
-      setStep('pick');
+      setPastedKey('');
+      setError(toApiError(err).message || 'Could not generate a code. Try again.');
+      setStep('key');
     }
-  }, []);
+  }, [pastedKey]);
 
   // Poll loop while step === 'code'.
   useEffect(() => {
@@ -181,7 +136,6 @@ export default function LinkNew(): ReactElement {
         const res = await pollLinkCode(codeState!.code);
         if (cancelled) return;
         if (res.status === 'completed' && res.linkId) {
-          keyConsumedRef.current = true;
           setLinkId(res.linkId);
           setStep('success');
           return;
@@ -190,14 +144,6 @@ export default function LinkNew(): ReactElement {
         if (cancelled) return;
         const apiErr = toApiError(err);
         if (apiErr.status === 410) {
-          if (codeState && !keyConsumedRef.current) {
-            try {
-              await revokeMcpKey(codeState.keyId);
-              keyConsumedRef.current = true;
-            } catch {
-              /* best-effort */
-            }
-          }
           setStep('expired');
           return;
         }
@@ -221,34 +167,9 @@ export default function LinkNew(): ReactElement {
     return () => window.clearTimeout(id);
   }, [step, linkId, navigate]);
 
-  // On unmount: revoke an unconsumed key so we don't leak orphan keys.
-  useEffect(() => {
-    return () => {
-      const keyId = codeState?.keyId;
-      plaintextKeyRef.current = null;
-      if (keyId && !keyConsumedRef.current) {
-        try {
-          const p = revokeMcpKey(keyId) as Promise<void> | undefined;
-          p?.catch?.(() => undefined);
-        } catch {
-          /* best-effort */
-        }
-      }
-    };
-  }, [codeState]);
-
-  const onExpired = useCallback(async () => {
-    if (!codeState) return;
-    if (!keyConsumedRef.current) {
-      try {
-        await revokeMcpKey(codeState.keyId);
-        keyConsumedRef.current = true;
-      } catch {
-        /* best-effort */
-      }
-    }
+  const onExpired = useCallback(() => {
     setStep('expired');
-  }, [codeState]);
+  }, []);
 
   // The bot handle shown in claim instructions — always the REAL @username.
   const botHandle = botUsername ? `@${botUsername}` : 'your tenant Telegram bot';
@@ -288,7 +209,7 @@ export default function LinkNew(): ReactElement {
                   Connect Telegram
                 </RouterLink>
                 <span className="text-sm text-moses-text-subtle">
-                  You're a tenant admin — you can set this up now.
+                  You hold the admin role for this app — you can set this up now.
                 </span>
               </div>
             ) : (
@@ -319,12 +240,73 @@ export default function LinkNew(): ReactElement {
           <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
             <button
               type="button"
-              onClick={() => void generateCode()}
+              onClick={() => {
+                setError(null);
+                setStep('key');
+              }}
               disabled={provider !== 'telegram'}
               className="min-h-[44px] rounded-bento bg-moses-accent px-4 text-sm font-semibold text-white hover:bg-moses-accent-hover focus:outline-none focus:ring-2 focus:ring-moses-accent/40 disabled:opacity-50"
             >
-              Generate code
+              Continue
             </button>
+          </div>
+        </BentoCard>
+      )}
+
+      {step === 'key' && (
+        <BentoCard title="Link a chat" subtitle="Step 2 of 3 — paste your Moses key">
+          <div className="flex flex-col gap-4">
+            <ol className="list-decimal space-y-1 pl-5 text-sm text-moses-text-muted">
+              <li>
+                In Moses open <span className="font-medium">Settings, API keys</span> and create a
+                key with the profile <span className="font-mono">moses-manager-full</span> and the
+                longest lifetime (90 days).
+              </li>
+              <li>Moses shows the key once. Copy it and paste it below.</li>
+            </ol>
+            <label className="flex flex-col gap-1 text-sm font-medium text-moses-text dark:text-moses-text-inverse">
+              Your Moses API key
+              <input
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                value={pastedKey}
+                onChange={(e) => setPastedKey(e.target.value)}
+                className="min-h-[44px] rounded-bento border border-moses-border bg-moses-surface-raised px-3 font-mono text-sm text-moses-text focus:outline-none focus:ring-2 focus:ring-moses-accent/40 dark:border-moses-border-dark dark:bg-moses-surface-dark-raised dark:text-moses-text-inverse"
+              />
+            </label>
+            <p className="text-sm text-moses-text-subtle">
+              The bot checks the key with Moses and stores it encrypted. It acts as you: what you
+              can do in Moses chat you can do from Telegram, except decisions Moses reserves for a
+              person signed in to Moses (approving held actions, switching autopilot). When the key
+              expires Telegram stops working until you link again, and you can revoke the key in
+              Moses at any time.
+            </p>
+            {error && (
+              <p role="alert" className="text-sm text-moses-status-error">
+                {error}
+              </p>
+            )}
+            <div className="flex flex-col gap-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setPastedKey('');
+                  setError(null);
+                  setStep('pick');
+                }}
+                className="min-h-[44px] rounded-bento border border-moses-border bg-moses-surface-raised px-4 text-sm font-medium text-moses-text hover:bg-moses-surface-sunken focus:outline-none focus:ring-2 focus:ring-moses-accent/40 dark:border-moses-border-dark dark:bg-moses-surface-dark-raised dark:text-moses-text-inverse"
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                onClick={() => void generateCode()}
+                className="min-h-[44px] rounded-bento bg-moses-accent px-4 text-sm font-semibold text-white hover:bg-moses-accent-hover focus:outline-none focus:ring-2 focus:ring-moses-accent/40"
+              >
+                Generate code
+              </button>
+            </div>
           </div>
         </BentoCard>
       )}
@@ -332,7 +314,7 @@ export default function LinkNew(): ReactElement {
       {step === 'generating' && (
         <BentoCard title="Generating your code…">
           <p className="text-sm text-moses-text-muted" aria-live="polite">
-            Minting your personal Moses key and asking the bot for a code.
+            Checking your key with Moses and asking the bot for a code.
           </p>
         </BentoCard>
       )}
@@ -364,7 +346,7 @@ export default function LinkNew(): ReactElement {
             )}
             <button
               type="button"
-              onClick={() => void cancelGeneration()}
+              onClick={cancelGeneration}
               className="min-h-[44px] rounded-bento border border-moses-border bg-moses-surface-raised px-4 text-sm font-medium text-moses-text hover:bg-moses-surface-sunken focus:outline-none focus:ring-2 focus:ring-moses-accent/40 dark:border-moses-border-dark dark:bg-moses-surface-dark-raised dark:text-moses-text-inverse"
             >
               Cancel
@@ -374,15 +356,19 @@ export default function LinkNew(): ReactElement {
       )}
 
       {step === 'expired' && (
-        <BentoCard title="Code expired" subtitle="No worries — we cleaned up the key">
+        <BentoCard title="Code expired" subtitle="Nothing was linked">
           <p className="text-sm text-moses-text-muted">
             The 60-second window closed before Telegram confirmed the link. The
-            unused key has been revoked.
+            code no longer works. If you are done, you can revoke the key in
+            Moses (Settings, API keys); otherwise try again with the same key.
           </p>
           <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
             <button
               type="button"
-              onClick={() => void generateCode()}
+              onClick={() => {
+                setError(null);
+                setStep('key');
+              }}
               className="min-h-[44px] rounded-bento bg-moses-accent px-4 text-sm font-semibold text-white hover:bg-moses-accent-hover focus:outline-none focus:ring-2 focus:ring-moses-accent/40"
             >
               Try again

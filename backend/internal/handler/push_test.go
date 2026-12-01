@@ -94,6 +94,37 @@ func doJSON(t *testing.T, srv *httptest.Server, method, path string, body interf
 // Authorization header entirely (used by the bearer-rejection tests).
 func doJSONWithBearer(t *testing.T, srv *httptest.Server, method, path string, body interface{}, tenantHeader, bearer string) *http.Response {
 	t.Helper()
+	return doJSONFull(t, srv, method, path, body, tenantHeader, bearer, callerFor(body, path))
+}
+
+// callerFor derives the calling user the platform proxy would stamp
+// (X-Moses-User-ID): the moses_user_id the request is about, else a fresh id.
+func callerFor(body interface{}, path string) string {
+	if m, ok := body.(map[string]interface{}); ok {
+		if v, ok := m["moses_user_id"].(string); ok {
+			if _, err := uuid.Parse(v); err == nil {
+				return v
+			}
+		}
+	}
+	if i := strings.Index(path, "moses_user_id="); i >= 0 {
+		rest := path[i+len("moses_user_id="):]
+		if j := strings.IndexByte(rest, '&'); j >= 0 {
+			rest = rest[:j]
+		}
+		return rest
+	}
+	return uuid.NewString()
+}
+
+// doJSONAs is doJSON with an explicit calling user.
+func doJSONAs(t *testing.T, srv *httptest.Server, method, path string, body interface{}, tenantHeader, user string) *http.Response {
+	t.Helper()
+	return doJSONFull(t, srv, method, path, body, tenantHeader, testPlatformBearer, user)
+}
+
+func doJSONFull(t *testing.T, srv *httptest.Server, method, path string, body interface{}, tenantHeader, bearer, user string) *http.Response {
+	t.Helper()
 	var rdr *bytes.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -109,6 +140,9 @@ func doJSONWithBearer(t *testing.T, srv *httptest.Server, method, path string, b
 	}
 	if tenantHeader != "" {
 		req.Header.Set("X-Moses-Tenant-ID", tenantHeader)
+	}
+	if user != "" {
+		req.Header.Set("X-Moses-User-ID", user)
 	}
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
@@ -195,7 +229,6 @@ func TestPushMessage_BodyValidation_400(t *testing.T) {
 		name string
 		body interface{}
 	}{
-		{"missing user", map[string]interface{}{"text": "hi"}},
 		{"bad user UUID", map[string]interface{}{"moses_user_id": "not-a-uuid", "text": "hi"}},
 		{"empty text", map[string]interface{}{"moses_user_id": uuid.NewString(), "text": ""}},
 		{"whitespace text", map[string]interface{}{"moses_user_id": uuid.NewString(), "text": "   "}},
@@ -214,7 +247,7 @@ func TestPushMessage_BodyValidation_400(t *testing.T) {
 // GET /api/v1/workspace/links
 // ============================================================================
 
-func TestListLinks_NoFilter_AllActive(t *testing.T) {
+func TestListLinks_OnlyCallers(t *testing.T) {
 	srv, store, _ := newPushServer(t, 0)
 	tenant := uuid.New()
 	userA := uuid.New()
@@ -222,13 +255,14 @@ func TestListLinks_NoFilter_AllActive(t *testing.T) {
 	seedLink(t, store, tenant, userA, "telegram", "tg-a")
 	seedLink(t, store, tenant, userB, "telegram", "tg-b")
 
-	resp := doJSON(t, srv, http.MethodGet, "/api/v1/workspace/links", nil, tenant.String())
+	resp := doJSONAs(t, srv, http.MethodGet, "/api/v1/workspace/links", nil, tenant.String(), userA.String())
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	var out linksResponse
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
-	require.Len(t, out.Links, 2)
+	require.Len(t, out.Links, 1)
+	require.Equal(t, userA, out.Links[0].MosesUserID)
 }
 
 func TestListLinks_WithUserFilter(t *testing.T) {
@@ -260,7 +294,7 @@ func TestNotifyLink_HappyPath_200(t *testing.T) {
 	link := seedLink(t, store, tenant, user, "telegram", "tg-notify")
 
 	body := map[string]interface{}{"text": "ping"}
-	resp := doJSON(t, srv, http.MethodPost, "/api/v1/workspace/links/"+link.ID.String()+"/notify", body, tenant.String())
+	resp := doJSONAs(t, srv, http.MethodPost, "/api/v1/workspace/links/"+link.ID.String()+"/notify", body, tenant.String(), user.String())
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -274,7 +308,7 @@ func TestNotifyLink_HappyPath_200(t *testing.T) {
 	require.Equal(t, "ping", sent[0].Msg.Text)
 }
 
-func TestNotifyLink_CrossTenant_403(t *testing.T) {
+func TestNotifyLink_CrossTenant_404(t *testing.T) {
 	srv, store, _ := newPushServer(t, 0)
 	tenantA := uuid.New()
 	tenantB := uuid.New()
@@ -282,13 +316,12 @@ func TestNotifyLink_CrossTenant_403(t *testing.T) {
 	link := seedLink(t, store, tenantA, user, "telegram", "tg-iso")
 
 	body := map[string]interface{}{"text": "ping"}
-	// Caller claims tenantB but addresses a link in tenantA → 403 per SPEC §7.
-	// The lookup is intentionally unscoped (internal-only) so we can return
-	// 403 (tenant mismatch) vs 404 (no such row). 403 is the audit signal —
-	// it indicates the platform proxy let a tenant-crossing call through.
-	resp := doJSON(t, srv, http.MethodPost, "/api/v1/workspace/links/"+link.ID.String()+"/notify", body, tenantB.String())
+	// Caller claims tenantB but addresses a link in tenantA: the lookup is
+	// tenant-scoped, so the link simply does not exist for them (404). The bot
+	// never confirms that another tenant's (or user's) link id exists.
+	resp := doJSONAs(t, srv, http.MethodPost, "/api/v1/workspace/links/"+link.ID.String()+"/notify", body, tenantB.String(), user.String())
 	defer resp.Body.Close()
-	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
 func TestNotifyLink_NotFound_404(t *testing.T) {
@@ -307,12 +340,12 @@ func TestNotifyLink_RateLimited_429(t *testing.T) {
 	link := seedLink(t, store, tenant, user, "telegram", "tg-rl")
 
 	body := map[string]interface{}{"text": "first"}
-	resp1 := doJSON(t, srv, http.MethodPost, "/api/v1/workspace/links/"+link.ID.String()+"/notify", body, tenant.String())
+	resp1 := doJSONAs(t, srv, http.MethodPost, "/api/v1/workspace/links/"+link.ID.String()+"/notify", body, tenant.String(), user.String())
 	resp1.Body.Close()
 	require.Equal(t, http.StatusOK, resp1.StatusCode)
 
 	body2 := map[string]interface{}{"text": "second"}
-	resp2 := doJSON(t, srv, http.MethodPost, "/api/v1/workspace/links/"+link.ID.String()+"/notify", body2, tenant.String())
+	resp2 := doJSONAs(t, srv, http.MethodPost, "/api/v1/workspace/links/"+link.ID.String()+"/notify", body2, tenant.String(), user.String())
 	defer resp2.Body.Close()
 	require.Equal(t, http.StatusTooManyRequests, resp2.StatusCode)
 	require.NotEmpty(t, resp2.Header.Get("Retry-After"))
@@ -397,7 +430,7 @@ func TestWorkspaceAuth_AcceptsCorrectBearer(t *testing.T) {
 	seedLink(t, store, tenant, user, "telegram", "tg-auth-ok")
 
 	// Correct bearer + correct tenant → must reach the handler and return data.
-	resp := doJSONWithBearer(t, srv, http.MethodGet, "/api/v1/workspace/links", nil, tenant.String(), testPlatformBearer)
+	resp := doJSONFull(t, srv, http.MethodGet, "/api/v1/workspace/links", nil, tenant.String(), testPlatformBearer, user.String())
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 

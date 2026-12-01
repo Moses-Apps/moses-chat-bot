@@ -7,6 +7,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 
 	"moses-chat-bot/backend/internal/db"
 	"moses-chat-bot/backend/internal/handler/middleware"
+	"moses-chat-bot/backend/internal/mosesclient"
 	"moses-chat-bot/backend/internal/service/linker"
 )
 
@@ -27,6 +29,10 @@ type Links struct {
 	linker  *linker.Linker
 	store   *db.Store
 	limiter *rateLimiter
+
+	// ProbeKey checks that a pasted Moses key can use chat before it is
+	// stored. nil skips the check (tests).
+	ProbeKey func(ctx context.Context, key string) error
 }
 
 // NewLinks constructs the handler. Rate limit is 5 code-mints / min / user
@@ -93,6 +99,14 @@ func (h *Links) handleCreateCode(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.APIKey) == "" {
 		writeError(w, http.StatusBadRequest, "apiKey is required")
 		return
+	}
+
+	if h.ProbeKey != nil {
+		if perr := h.ProbeKey(r.Context(), strings.TrimSpace(req.APIKey)); perr != nil {
+			status, code, msg := keyProbeAnswer(perr)
+			writeJSON(w, status, map[string]string{"error": msg, "code": code})
+			return
+		}
 	}
 
 	var hint *uuid.UUID
@@ -226,6 +240,28 @@ func (h *Links) handleDeleteLink(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 // GET /api/v1/messages   (optionally scoped with ?link_id=)
 // ============================================================================
+
+// keyProbeAnswer maps the platform's answer about a pasted key to what the
+// person is told. A refused key is the person's to fix; an unavailable or
+// restarting platform is not their fault and is not called a bad key.
+func keyProbeAnswer(err error) (status int, code, msg string) {
+	switch {
+	case err == nil:
+		return 0, "", ""
+	case errors.Is(err, mosesclient.ErrUnauthorized):
+		return http.StatusBadRequest, "key_rejected",
+			"Moses did not accept that key. Copy it again from Moses, Settings, API keys (it is shown once, when you create it), and check it has not expired or been revoked."
+	case errors.Is(err, mosesclient.ErrForbidden):
+		return http.StatusBadRequest, "key_cannot_chat",
+			"That key cannot use chat. Create a new key with the profile moses-manager-full in Moses, Settings, API keys."
+	case errors.Is(err, mosesclient.ErrServerRestarting):
+		return http.StatusServiceUnavailable, "moses_updating",
+			"Moses is restarting for an update. Try again in a minute."
+	default:
+		return http.StatusBadGateway, "moses_unavailable",
+			"Moses did not answer just now, so the key could not be checked. Try again in a moment."
+	}
+}
 
 const (
 	defaultMessageLimit = 100

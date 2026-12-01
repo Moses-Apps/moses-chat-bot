@@ -231,60 +231,6 @@ func (s *Store) ListActiveLinksByMosesUser(
 	return pgx.CollectRows(rows, pgx.RowToStructByName[ChatRelayLink])
 }
 
-// ListAllActiveLinksByTenant returns every active link in the tenant. Used by
-// the workspace-tool GET /workspace/links endpoint when MM asks "who has any
-// provider linked?" without specifying a user.
-func (s *Store) ListAllActiveLinksByTenant(
-	ctx context.Context,
-	tenantID uuid.UUID,
-) ([]ChatRelayLink, error) {
-	if err := requireTenant(tenantID); err != nil {
-		return nil, err
-	}
-	const q = `
-		SELECT id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
-		FROM chat_relay_links
-		WHERE tenant_id = $1 AND is_active = true
-		ORDER BY created_at DESC
-	`
-	rows, err := s.pool.Query(ctx, q, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return pgx.CollectRows(rows, pgx.RowToStructByName[ChatRelayLink])
-}
-
-// GetLinkByIDAnyTenant resolves a link by id without tenant scoping. The
-// caller MUST verify the returned TenantID matches the calling context — this
-// method exists because the workspace-tool /workspace/links/:id/notify path
-// needs to distinguish "no such link" (404) from "wrong tenant" (403). For
-// any caller that doesn't need that distinction, prefer a tenant-scoped query.
-//
-// Internal use only; never expose this through an unauthenticated path.
-func (s *Store) GetLinkByIDAnyTenant(
-	ctx context.Context,
-	id uuid.UUID,
-) (*ChatRelayLink, error) {
-	const q = `
-		SELECT id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
-		FROM chat_relay_links
-		WHERE id = $1
-	`
-	rows, err := s.pool.Query(ctx, q, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	link, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[ChatRelayLink])
-	if err != nil {
-		return nil, err
-	}
-	return &link, nil
-}
-
 // GetLinkByID fetches a single link by id, scoped to tenantID. Returns
 // pgx.ErrNoRows when no row matches (callers collapse to 404 so the bot
 // never reveals cross-tenant existence). Both active and inactive rows
@@ -317,7 +263,8 @@ func (s *Store) DeactivateLink(ctx context.Context, tenantID uuid.UUID, id uuid.
 	}
 	const q = `
 		UPDATE chat_relay_links
-		SET is_active = false, deactivated_at = NOW(), deactivation_reason = $3
+		SET is_active = false, deactivated_at = NOW(), deactivation_reason = $3,
+		    encrypted_api_key = '\x'::bytea
 		WHERE tenant_id = $1 AND id = $2 AND is_active = true
 	`
 	_, err := s.pool.Exec(ctx, q, tenantID, id, reason)
@@ -645,4 +592,14 @@ func (s *Store) DeleteBotConfig(ctx context.Context, tenantID uuid.UUID) error {
 	}
 	_, err := s.pool.Exec(ctx, `DELETE FROM telegram_bot_config WHERE tenant_id = $1`, tenantID)
 	return err
+}
+
+// DeleteMessagesOlderThan removes relay history (message text and metadata)
+// older than cutoff across all links. It is the retention sweep's one write.
+func (s *Store) DeleteMessagesOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM chat_relay_messages WHERE occurred_at < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }

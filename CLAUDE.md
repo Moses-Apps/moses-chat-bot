@@ -4,20 +4,22 @@
 
 ## What this is
 
-A self-contained marketplace app. Each tenant installs it once; per-user links via a `/link <code>` flow from inside Moses UI. Auth model is Type C (per-user MCP API keys with `moses-manager-full` profile) — the bot does not impersonate; the user's API key carries their permissions natively.
+A self-contained marketplace app. Each tenant installs it once; per-user links via a `/link <code>` flow. Auth model: the person creates a `moses-manager-full` API key in Moses and pastes it (the app runs on its own origin with no Moses session and cannot mint one); the bot checks it, stores it encrypted, and acts with it. The bot does not impersonate; the key carries the person's permissions.
 
-Inbound (Telegram → Moses): webhook → resolve link → forward as the user's bearer token to `POST /api/v1/chat/conversations/:id/messages` on moses-backend → stream reply back to Telegram.
+Inbound (Telegram → Moses): long-poll (webhook opt-in) → resolve link → `POST /api/v1/ai/chat/stream` with the person's bearer → poll `GET /api/v1/chat/conversations/:id/messages` for the answer (and later answers) → Telegram.
 
-Outbound (Moses → user): bot exposes OpenAPI `/api/v1/push/message`. Moses Manager auto-discovers it as `workspace_moses-chat-bot_pushMessage` and uses it for completion / status notifications.
+Outbound (Moses → person): the app publishes four OpenAPI operations (`pushMessage`, `listLinks`, `notifyLink`, `listRecentMessages`); each acts only for the calling user (`X-Moses-User-ID` from the workspace-tool proxy).
+
+Who is calling the admin UI comes only from the gateway identity headers (`X-Moses-User-ID`, `X-Moses-Tenant-ID`, `X-Moses-App-Role`). The browser never calls the Moses API. Rules to keep: no root-relative fetches, no cookies/CSRF tokens, no third-party origins (`frontend/src/test/appOrigin.test.ts`), one version everywhere (`backend/tests/release`), only caller-bound operations in `openapi.json`.
 
 **Read SPEC.md first.** It's the canonical design. CLAUDE.md only points at it.
 
 ## Tech stack
 
-- Backend: Go 1.24 + standard library HTTP + sqlc-generated queries against PostgreSQL.
-- Frontend: React 19 + TypeScript + Vite + Tailwind + Zustand.
+- Backend: Go 1.27 + standard library HTTP + pgx against PostgreSQL.
+- Frontend: React 19 + TypeScript 7 + Vite 8 + Tailwind 4 + React Compiler + TanStack Query + Zustand.
 - Container: same multi-stage pattern as `fullstack-chat`.
-- Helm: minimal chart (deployment + service + ingress + postgres via `dependencies`).
+- Helm: chart with hardened deployments, service, bundled postgres 16, master-key secret.
 
 ## Repo layout (planned)
 
@@ -62,7 +64,7 @@ moses-chat-bot/
 
 ```bash
 cd backend && go vet ./... && go test ./... && go build ./...
-cd frontend && npm install && npm run lint && npm test -- --run && npm run build
+cd frontend && npm ci && npm run lint && npm test && npm run build
 ```
 
 ## Deploy locally
@@ -97,6 +99,8 @@ bd close <id>
 bd sync                     # commit beads changes
 ```
 
-## Platform changes required
+## Platform gaps (no supported path today)
 
-A single narrow PR against moses-platform-prep adds a `profile` field to `CreateUserAPIKeyHandler`. Tracked in `moses-platform-prep/.beads/` (look for issues prefixed with `BOT-` or referencing `chat-bot`). The bot does not work until that PR ships.
+- An app cannot chat for a person without a human in the loop; hence the pasted key. Proposal: a standing, revocable, narrow delegated-chat grant per person.
+- App Service identity headers are forgeable by any pod in the namespace.
+- A conversation created with a key cannot declare its app scope, so the bot's own tools are not reachable from its chats.

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "timezone": "Europe/Berlin",
+  "schedule": ["before 6am on monday"],
+  "minimumReleaseAge": "7 days",
+  "enabledManagers": ["gomod", "dockerfile", "npm", "github-actions", "custom.regex", "pre-commit"],
+  "packageRules": [
+    {
+      "description": "npm: wait 7 days after release (supply-chain cooldown).",
+      "matchManagers": ["npm"],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "Go modules and images: 3 days.",
+      "matchManagers": ["gomod", "dockerfile", "github-actions"],
+      "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "Go toolchain: go.mod `go` line and the golang builder image move together.",
+      "matchPackageNames": ["go", "golang"],
+      "groupName": "go toolchain"
+    },
+    {
+      "description": "Alpine release line (builder and runtime images share it).",
+      "matchPackageNames": ["alpine"],
+      "groupName": "alpine base"
+    },
+    {
+      "description": "Node and nginx base images.",
+      "matchPackageNames": ["node", "nginx"],
+      "groupName": "frontend base images"
+    },
+    {
+      "description": "The React toolchain moves together (compiler, plugins, vite, vitest, TypeScript).",
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["vite", "vitest", "typescript", "@vitejs/plugin-react", "@rolldown/plugin-babel", "@babel/core", "babel-plugin-react-compiler", "jsdom"],
+      "groupName": "frontend toolchain"
+    },
+    {
+      "description": "PostgreSQL: never a major bump. A persisted data directory cannot be opened by another major version; that needs a dump and restore, planned by a person.",
+      "matchPackageNames": ["postgres"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "Never merge automatically: the bot holds people's API keys.",
+      "matchPackageNames": ["*"],
+      "automerge": false
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "The bundled PostgreSQL image in helm/values.yaml. The chart's own images.* are placeholders the platform overrides, so the helm-values manager stays off.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^helm/values\\.yaml$/"],
+      "matchStrings": ["repository: postgres\\s+tag: \"(?<currentValue>[^\"]+)\""],
+      "depNameTemplate": "postgres",
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    }
+  ],
+  "vulnerabilityAlerts": { "labels": ["security"], "minimumReleaseAge": null }
+}

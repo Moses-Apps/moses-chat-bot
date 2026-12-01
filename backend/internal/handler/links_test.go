@@ -25,7 +25,6 @@ func stampIdentity(userID, tenantID uuid.UUID) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := context.WithValue(r.Context(), middleware.UserIDKey, userID)
 			ctx = context.WithValue(ctx, middleware.TenantIDKey, tenantID)
-			ctx = context.WithValue(ctx, middleware.BearerKey, "test-bearer")
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -37,7 +36,7 @@ func newHandlerServer(t *testing.T, userID, tenantID uuid.UUID) (*httptest.Serve
 	resetHandlerDB(t, pool)
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := linker.New(store, env, nil)
+	l := linker.New(store, env)
 
 	links := NewLinks(l, store)
 	protected := http.NewServeMux()

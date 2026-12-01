@@ -25,7 +25,7 @@ jobs:
       actions: read
     strategy:
       matrix:
-        go-version: ['1.26.4']
+        go-version: ["1.27.4"]
     # Postgres service container — testcontainer-backed tests in this repo
     # talk to a real Postgres. TEST_DATABASE_URL lets the test bootstrap skip
     # spinning a container and reuse the service instead, which is much
@@ -79,7 +79,7 @@ jobs:
         run: go build ./...
 
   frontend:
-    name: Frontend (Node 20)
+    name: Frontend (Node 26)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -90,7 +90,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '26'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -123,7 +123,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '26'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -252,7 +252,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '26'
 
       # T-PUSH-1 lands the real openapi.json. Until then it may be missing
       # or a stub. Skip with a warning rather than failing CI on unrelated

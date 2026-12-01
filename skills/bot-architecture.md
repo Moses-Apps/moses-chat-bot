@@ -5,7 +5,11 @@ description: Use when sending messages to a user's mobile chat (Telegram via mos
 
 # moses-chat-bot — Pushing to a User's Mobile Chat
 
-The `moses-chat-bot` app is a bridge: Telegram (today; Discord/Slack later) inbound becomes a Moses Manager conversation under the user's API key, and outbound MM-side notifications fan out to the same Telegram chat via this app's workspace-tool surface. Use this skill when you (Moses Manager, an execution agent, or any caller with the workspace tools) want to ping a user on their phone.
+The `moses-chat-bot` app is a bridge: Telegram (today; Discord/Slack later) inbound becomes a Moses Manager conversation under the user's own API key, and outbound notifications reach the same Telegram chat via this app's workspace-tool surface. Use this skill when you (Moses Manager, an execution agent, or any caller with the workspace tools) want to ping the person you are working for on their phone.
+
+**Every tool acts only for the person whose chat is calling it.** The platform stamps the calling user; the bot binds each tool to that user. You cannot message, list or read the history of anyone else, and another person's link looks like it does not exist. There is no tenant-wide blast: to tell several people something, each person's own chat has to do it.
+
+**App scope.** A chat can call App Tools only from the apps switched on for it. A conversation the bot itself opens from Telegram starts with none, so these tools are usually NOT available there: your answers in that conversation reach the Telegram chat automatically (the bot relays them), so just answer. In any other chat, if the tools are missing, ask the person to switch the app on (`moses_include_app`).
 
 ## The four workspace tools
 
@@ -13,12 +17,12 @@ The bot exposes OpenAPI at `/api/openapi.json`, which the platform auto-discover
 
 | Tool | When to call |
 |------|--------------|
-| `workspace_moses_chat_bot_pushMessage` | Fan-out to **all** of a single user's active links. Use when you know the `moses_user_id` and want every device that user linked to buzz. This is the workhorse for terminal events: deploy succeeded, ticket DONE, approval needed. |
-| `workspace_moses_chat_bot_listLinks` | Discovery. Use when you don't already know which users are linked — e.g. before a tenant-wide license-expiry blast. Returns active links for the calling tenant only. |
-| `workspace_moses_chat_bot_notifyLink` | Single-link send by `link_id`. Cheaper than `pushMessage` because it skips the user-to-links lookup. Use when you already have the link from `listLinks` or a previous push. |
-| `workspace_moses_chat_bot_listRecentMessages` | Read up to the last 100 relay turns for a user. Use for context-aware follow-ups ("you asked me about X yesterday — that build just succeeded"). |
+| `workspace_moses_chat_bot_pushMessage` | Send to **all** of the calling user's active links. Omit `moses_user_id` (it defaults to the caller; any other id is refused). This is the workhorse for terminal events: deploy succeeded, ticket DONE, approval needed. |
+| `workspace_moses_chat_bot_listLinks` | Discovery of the calling user's own links ("is Telegram linked?"). |
+| `workspace_moses_chat_bot_notifyLink` | Single-link send by `link_id`, for one of the caller's own links. |
+| `workspace_moses_chat_bot_listRecentMessages` | Read the calling user's recent relay turns (up to 100; history is kept for 30 days by default). Use for context-aware follow-ups ("you asked me about X yesterday — that build just succeeded"). |
 
-Tenant safety: every call is already scoped to the calling tenant by the workspace-tool wedge. You cannot push to a link in a different tenant even if you know its ID.
+Safety: the bot refuses another user's id and treats another user's link as absent. Messages you send are plain text on a phone: never put secrets or other people's data in them.
 
 ## When to push, and when not to
 
@@ -32,7 +36,7 @@ Tenant safety: every call is already scoped to the calling tenant by the workspa
   broke.
 - Agent-pod completion for work the user explicitly kicked off.
 - Completion or failure of work launched while autopilot (per-conversation auto-approve) is on.
-- Security or license alerts (key revoked, license expiring this week, quota hit).
+- Security or license alerts that concern this person (key expiring or revoked, quota hit).
 - Hard errors that block the user from continuing.
 
 **Don't push for:**
@@ -80,7 +84,7 @@ Too much chrome, eats screen real estate, ignores the medium.
 
 ## Privacy and tenant safety
 
-The bot's auth model already prevents cross-tenant pushes, but **content** is still on you:
+The bot's auth model prevents cross-user and cross-tenant pushes, but **content** is still on you:
 
 - Never include another tenant's user names, ticket descriptions, chart contents, or repo paths.
 - Don't echo the user's own message text back at them. It's already in their chat history; you're just adding noise.
@@ -95,45 +99,25 @@ The bot's outbound bucket is **30 messages per minute per link**. Treat that as 
 - Aggregate multi-event scenarios into one push. "Three deployments completed: my-app, billing-api, web" is one message; three separate pushes is three buzzes and an annoyed user.
 - For a high-frequency event source, prefer `listRecentMessages` + a digest over real-time fan-out.
 - Don't retry on the rate-limited response in a tight loop. Back off, aggregate, send once.
-- The bot also gates its own outbound when the user has `/dnd` active. You don't need to suppress separately — just send normally; the bot drops or queues per the user's settings.
+- `/dnd` is not implemented yet: the bot does not suppress anything for the person. Judge the hour yourself.
 
 ## Common patterns
 
-**Push to one user on ticket DONE.** You have the `moses_user_id` from the ticket's `completed_by_user_id`:
+**Push to the person you are working for on ticket DONE:**
 
 ```
 workspace_moses_chat_bot_pushMessage({
-  moses_user_id: "<user-uuid>",
   text: "**Ticket DONE:** CHAT-7xy2 (Refactor auth middleware). Merge succeeded; my-app v1.4.0 deploying now.",
   markdown: true
 })
 ```
 
-**Notify all linked users about an upcoming license expiry** (tenant-wide blast):
-
-```
-const { links } = workspace_moses_chat_bot_listLinks({ active_only: true })
-for (const link of links) {
-  workspace_moses_chat_bot_notifyLink({
-    link_id: link.id,
-    text: `**Heads up:** your tenant's license expires in 5 days. Renew in Tenant Admin → License.`,
-    markdown: true
-  })
-}
-```
-
-Use `notifyLink` in the loop, not `pushMessage` per user — you already have the link IDs, so skip the lookup.
-
 **Context-aware follow-up.** You're answering a question and want to reference the user's recent context:
 
 ```
-const { messages } = workspace_moses_chat_bot_listRecentMessages({
-  moses_user_id: "<user-uuid>",
-  limit: 20
-})
+const { messages } = workspace_moses_chat_bot_listRecentMessages({ limit: 20 })
 // Inspect for the topic the user asked about, then push the answer
 workspace_moses_chat_bot_pushMessage({
-  moses_user_id: "<user-uuid>",
   text: "**Update on the migration you asked about:** schema 951 applied cleanly on prod. No rollback needed.",
   markdown: true
 })
@@ -143,7 +127,6 @@ workspace_moses_chat_bot_pushMessage({
 
 ```
 workspace_moses_chat_bot_pushMessage({
-  moses_user_id: "<user-uuid>",
   text: "**Deploy failed:** my-app build phase errored — `compile error: backend/internal/services/foo.go:42`. Logs in Moses Git → Executions → exec abc12345.",
   markdown: true
 })
@@ -152,6 +135,6 @@ workspace_moses_chat_bot_pushMessage({
 ## What this skill is NOT
 
 - Not a replacement for the in-Moses UI. The bot's frontend at `/apps/<tenant>/moses-chat-bot/` is where users manage their own links, view relay history, and configure DND/notification preferences — you don't push *to* the frontend, the user opens it themselves.
-- Not a way to change inbound chat behaviour. When the user types into Telegram, the bot routes them into Moses Manager via their API key. That path is the normal MM tool surface and has nothing to do with this skill.
+- Not a way to change inbound chat behaviour. When the user types into Telegram, the bot routes them into Moses Manager via their own API key and relays every answer back. Held actions cannot be approved from Telegram, and autopilot cannot be switched from there: those stay a signed-in person's decision in Moses.
 - Not a fallback channel for things you couldn't say in-chat. If you're answering a question in Moses Manager, answer it in Moses Manager. Pushing to the user's phone is for events they aren't currently watching for.
 - Not a metrics or analytics surface. If you need delivery stats, the bot's own admin frontend has them; don't try to reconstruct them from `listRecentMessages`.

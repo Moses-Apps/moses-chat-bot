@@ -25,20 +25,19 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"moses-chat-bot/backend/internal/db"
-	"moses-chat-bot/backend/internal/mosesclient"
 	"moses-chat-bot/backend/internal/service/crypto"
 )
 
 // Sentinel errors. Callers (HTTP handlers, provider webhook) match these
 // with errors.Is to render the right user-facing message.
 var (
-	ErrInvalidCode      = errors.New("linker: invalid code")
-	ErrExpired          = errors.New("linker: code expired")
-	ErrLockedOut        = errors.New("linker: too many failed attempts; try again later")
-	ErrUnknownUser      = errors.New("linker: provider user has not registered via /start")
-	ErrAlreadyLinked    = errors.New("linker: provider user already has an active link")
-	ErrLinkNotFound     = errors.New("linker: link not found")
-	ErrEmptyAPIKey      = errors.New("linker: api key required")
+	ErrInvalidCode   = errors.New("linker: invalid code")
+	ErrExpired       = errors.New("linker: code expired")
+	ErrLockedOut     = errors.New("linker: too many failed attempts; try again later")
+	ErrUnknownUser   = errors.New("linker: provider user has not registered via /start")
+	ErrAlreadyLinked = errors.New("linker: provider user already has an active link")
+	ErrLinkNotFound  = errors.New("linker: link not found")
+	ErrEmptyAPIKey   = errors.New("linker: api key required")
 )
 
 // Default knobs. The HTTP handler may override expiresIn per request,
@@ -59,20 +58,16 @@ const (
 type Linker struct {
 	store    *db.Store
 	envelope *crypto.Envelope
-	moses    *mosesclient.Client
 
 	lockout *lockoutTable
 	known   *knownTable
 }
 
-// New constructs a Linker. moses may be nil in tests that exercise the
-// linking flow without exercising platform revocation; the Unlink path
-// then degrades to deactivation-only.
-func New(store *db.Store, envelope *crypto.Envelope, moses *mosesclient.Client) *Linker {
+// New constructs a Linker.
+func New(store *db.Store, envelope *crypto.Envelope) *Linker {
 	return &Linker{
 		store:    store,
 		envelope: envelope,
-		moses:    moses,
 		lockout:  newLockoutTable(),
 		known:    newKnownTable(),
 	}
@@ -299,27 +294,19 @@ func (l *Linker) CompleteLink(
 	return link, nil
 }
 
-// Unlink soft-deactivates the link and best-effort revokes the underlying
-// platform API key. A platform revoke failure does not block deactivation
-// — the bot's own state is the source of truth for the relay; the API
-// key may already have been revoked by the user from the platform UI,
-// in which case 404 is the success case (mosesclient.RevokeAPIKey
-// already collapses 404 to nil).
+// Unlink deactivates the link and wipes the stored key. The platform key itself
+// is NOT revoked here: only a signed-in person can revoke it (Moses ->
+// Settings -> API keys), and the bot never holds the key's id. The UI tells the
+// person to do that.
 func (l *Linker) Unlink(ctx context.Context, tenantID uuid.UUID, mosesUserID uuid.UUID, linkID uuid.UUID) error {
 	if linkID == uuid.Nil {
 		return ErrLinkNotFound
 	}
-	link, err := l.findOwnedLink(ctx, tenantID, mosesUserID, linkID)
-	if err != nil {
+	if _, err := l.findOwnedLink(ctx, tenantID, mosesUserID, linkID); err != nil {
 		return err
 	}
 	if err := l.store.DeactivateLink(ctx, tenantID, linkID, "user_unlink"); err != nil {
 		return fmt.Errorf("linker: deactivate: %w", err)
-	}
-	if link.APIKeyIDHint != nil && l.moses != nil {
-		if err := l.moses.RevokeAPIKey(ctx, *link.APIKeyIDHint); err != nil {
-			log.Printf("linker: best-effort key revoke failed for link %s: %v", linkID, err)
-		}
 	}
 	return nil
 }

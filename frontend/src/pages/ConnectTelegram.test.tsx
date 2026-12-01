@@ -6,21 +6,19 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { axe } from 'jest-axe';
 
-vi.mock('@/lib/platform', () => ({
-  getViewer: vi.fn(),
-}));
 vi.mock('@/lib/bot-api', async () => {
   const actual = await vi.importActual<typeof import('@/lib/bot-api')>('@/lib/bot-api');
   return {
     ...actual,
+    getViewer: vi.fn(),
     getTelegramInfo: vi.fn(),
     connectTelegram: vi.fn(),
     disconnectTelegram: vi.fn(),
   };
 });
 
-import { getViewer } from '@/lib/platform';
 import {
+  getViewer,
   getTelegramInfo,
   connectTelegram,
   disconnectTelegram,
@@ -47,12 +45,12 @@ beforeEach(() => {
 
 describe('<ConnectTelegram />', () => {
   it('blocks non-admin viewers with a permission-required card', async () => {
-    vi.mocked(getViewer).mockResolvedValueOnce({ isTenantAdmin: false });
+    vi.mocked(getViewer).mockResolvedValueOnce({ isAdmin: false });
 
     renderWizard();
 
     await waitFor(() =>
-      expect(screen.getByText(/tenant admin required/i)).toBeInTheDocument(),
+      expect(screen.getByText(/admin role required/i)).toBeInTheDocument(),
     );
     // The wizard's token field must not render for a non-admin.
     expect(screen.queryByLabelText(/bot token/i)).toBeNull();
@@ -60,7 +58,7 @@ describe('<ConnectTelegram />', () => {
   });
 
   it('renders the BotFather hand-off and token field for an admin', async () => {
-    vi.mocked(getViewer).mockResolvedValueOnce({ isTenantAdmin: true });
+    vi.mocked(getViewer).mockResolvedValueOnce({ isAdmin: true });
     vi.mocked(getTelegramInfo).mockResolvedValueOnce({ configured: false });
 
     renderWizard();
@@ -75,7 +73,7 @@ describe('<ConnectTelegram />', () => {
   });
 
   it('connects the bot on the happy path and shows the @username', async () => {
-    vi.mocked(getViewer).mockResolvedValueOnce({ isTenantAdmin: true });
+    vi.mocked(getViewer).mockResolvedValueOnce({ isAdmin: true });
     vi.mocked(getTelegramInfo).mockResolvedValueOnce({ configured: false });
     vi.mocked(connectTelegram).mockResolvedValueOnce({
       configured: true,
@@ -96,7 +94,7 @@ describe('<ConnectTelegram />', () => {
   });
 
   it('surfaces a connect error without leaving the wizard', async () => {
-    vi.mocked(getViewer).mockResolvedValueOnce({ isTenantAdmin: true });
+    vi.mocked(getViewer).mockResolvedValueOnce({ isAdmin: true });
     vi.mocked(getTelegramInfo).mockResolvedValueOnce({ configured: false });
     vi.mocked(connectTelegram).mockRejectedValueOnce({
       status: 400,
@@ -118,7 +116,7 @@ describe('<ConnectTelegram />', () => {
   });
 
   it('shows the connected state and supports disconnect', async () => {
-    vi.mocked(getViewer).mockResolvedValueOnce({ isTenantAdmin: true });
+    vi.mocked(getViewer).mockResolvedValueOnce({ isAdmin: true });
     vi.mocked(getTelegramInfo).mockResolvedValueOnce({
       configured: true,
       username: 'moses_existing_bot',
@@ -140,7 +138,7 @@ describe('<ConnectTelegram />', () => {
   });
 
   it('has no axe violations in the wizard state', async () => {
-    vi.mocked(getViewer).mockResolvedValueOnce({ isTenantAdmin: true });
+    vi.mocked(getViewer).mockResolvedValueOnce({ isAdmin: true });
     vi.mocked(getTelegramInfo).mockResolvedValueOnce({ configured: false });
 
     const { container } = renderWizard();
@@ -150,11 +148,11 @@ describe('<ConnectTelegram />', () => {
   });
 
   it('has no axe violations in the forbidden state', async () => {
-    vi.mocked(getViewer).mockResolvedValueOnce({ isTenantAdmin: false });
+    vi.mocked(getViewer).mockResolvedValueOnce({ isAdmin: false });
 
     const { container } = renderWizard();
     await waitFor(() =>
-      expect(screen.getByText(/tenant admin required/i)).toBeInTheDocument(),
+      expect(screen.getByText(/admin role required/i)).toBeInTheDocument(),
     );
     const results = await axe(container);
     expect(results).toHaveNoViolations();

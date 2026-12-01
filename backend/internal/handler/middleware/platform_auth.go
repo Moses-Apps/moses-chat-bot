@@ -57,6 +57,12 @@ var authDisabledOnce sync.Once
 // the tenant header is only trusted after the bearer check passes.
 func RequirePlatformAPIKey(expectedToken string) func(http.Handler) http.Handler {
 	devBypass := os.Getenv(platformAuthDisabledEnv) == "true"
+	if devBypass && os.Getenv("MOSES_DEPLOYED") == "1" {
+		// A deployed pod never skips the gate, whatever the env says: a stray
+		// dev flag in a chart value must not open the workspace-tool surface.
+		slog.Error("BOT_PLATFORM_AUTH_DISABLED is ignored on a deployed pod (MOSES_DEPLOYED=1)")
+		devBypass = false
+	}
 	if devBypass {
 		authDisabledOnce.Do(func() {
 			slog.Warn("BOT_PLATFORM_AUTH_DISABLED=true; workspace-tool surface bearer gate is OFF — local-dev ONLY",

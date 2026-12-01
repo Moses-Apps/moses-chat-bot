@@ -139,7 +139,7 @@ func TestCreateCode_RoundTrip(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	tenant := uuid.New()
 	user := uuid.New()
@@ -160,7 +160,7 @@ func TestCreateCode_EmptyAPIKey(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	_, _, err := l.CreateCode(ctx, uuid.New(), uuid.New(), "", nil, 60*time.Second)
 	require.ErrorIs(t, err, ErrEmptyAPIKey)
@@ -172,7 +172,7 @@ func TestCompleteLink_HappyPath(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	tenant := uuid.New()
 	user := uuid.New()
@@ -210,7 +210,7 @@ func TestCompleteLink_UnknownUser_Rejected(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	code, _, err := l.CreateCode(ctx, uuid.New(), uuid.New(), "plat_abc123", nil, 60*time.Second)
 	require.NoError(t, err)
@@ -225,7 +225,7 @@ func TestCompleteLink_ExpiredCode_Rejected(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	tenant := uuid.New()
 	user := uuid.New()
@@ -248,7 +248,7 @@ func TestCompleteLink_BruteForce_LockoutAfterThreeFailures(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	l.RegisterKnown("telegram", "tg-brute")
 
@@ -274,7 +274,7 @@ func TestCompleteLink_AlreadyLinked_RejectsSecondActiveForSameProviderUser(t *te
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	tenant := uuid.New()
 	userA := uuid.New()
@@ -292,25 +292,13 @@ func TestCompleteLink_AlreadyLinked_RejectsSecondActiveForSameProviderUser(t *te
 	require.ErrorIs(t, err, ErrAlreadyLinked)
 }
 
-// fakeRevoker captures RevokeAPIKey calls without actually doing HTTP.
-type fakeRevoker struct {
-	called []uuid.UUID
-	err    error
-}
-
-func (f *fakeRevoker) RevokeAPIKey(_ context.Context, keyID uuid.UUID) error {
-	f.called = append(f.called, keyID)
-	return f.err
-}
-
-func TestUnlink_DeactivatesAndRevokesBestEffort(t *testing.T) {
+func TestUnlink_Deactivates(t *testing.T) {
 	pool := setupTestDB(t)
 	resetDB(t, pool)
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	// Use nil moses client to exercise the no-revoke path.
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	tenant := uuid.New()
 	user := uuid.New()
@@ -334,7 +322,7 @@ func TestUnlink_NotFoundForWrongUser(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	tenant := uuid.New()
 	owner := uuid.New()
@@ -355,7 +343,7 @@ func TestCleanupSweeper_DeletesExpired(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	tenant := uuid.New()
 	user := uuid.New()
@@ -377,7 +365,7 @@ func TestPollCode_UnknownCode(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	status, linkID, err := l.PollCode(ctx, uuid.New(), uuid.New(), "ffffff")
 	require.NoError(t, err)
@@ -391,7 +379,7 @@ func TestPollCode_Expired(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := New(store, env, nil)
+	l := New(store, env)
 
 	tenant := uuid.New()
 	user := uuid.New()

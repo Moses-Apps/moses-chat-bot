@@ -25,16 +25,19 @@ spec:
         {{- end }}
         moses-manager.eu/managed-by: moses
     spec:
-      {{- with .Values.podSecurityContext }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml (mergeOverwrite (deepCopy .Values.podSecurityContext) (.Values.backend.podSecurityContext | default dict)) | nindent 8 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
       containers:
         - name: backend
-          {{- with .Values.securityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- toYaml (mergeOverwrite (deepCopy .Values.securityContext) (.Values.backend.securityContext | default dict)) | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           image: "{{ .Values.images.backend.repository }}:{{ .Values.images.backend.tag }}"
           imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
           ports:
@@ -46,21 +49,18 @@ spec:
             {{- include "moses-chat-bot.envFromSecrets" . | nindent 12 }}
           {{- end }}
           env:
+            # The platform writes env.* (single image) and globalEnv.* (multi
+            # image) - this chart is multi-image, so globalEnv carries
+            # MOSES_INTERNAL_API_BASE, MOSES_API_BASE, MOSES_DEPLOYED, ... They
+            # are rendered below, once each, after these derived names.
             - name: MOSES_BASE_PATH
-              value: {{ .Values.moses.basePath | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_BASE_PATH" "fallback" .Values.moses.basePath) | quote }}
             - name: MOSES_APP_SLUG
-              value: {{ .Values.moses.appSlug | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_APP_SLUG" "fallback" .Values.moses.appSlug) | quote }}
             - name: MOSES_TENANT_ID
-              value: {{ .Values.moses.tenantId | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_TENANT_ID" "fallback" .Values.moses.tenantId) | quote }}
             - name: MOSES_CHART_ID
-              value: {{ .Values.moses.chartId | quote }}
-            - name: MOSES_INTERNAL_API_BASE
-              # The platform provisioner injects this under globalEnv.* for
-              # multi-image deploys (agent_helm_provisioner — see
-              # agent_helm_provisioner_test.go: "must emit under globalEnv.*").
-              # Reading it from env.backend left it empty → the backend could
-              # not reach moses-backend and every auth lookup 502'd.
-              value: {{ default "" (index (.Values.globalEnv | default dict) "MOSES_INTERNAL_API_BASE") | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_CHART_ID" "fallback" .Values.moses.chartId) | quote }}
             {{- if .Values.postgres.enabled }}
             - name: DATABASE_HOST
               value: {{ include "moses-chat-bot.postgresFullname" . | quote }}
@@ -93,12 +93,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "moses-chat-bot.masterKeySecretName" . }}
                   key: master-key.json
-            {{- range $key, $value := .Values.env.backend }}
-            {{- if ne $key "MOSES_INTERNAL_API_BASE" }}
-            - name: {{ $key }}
-              value: {{ $value | quote }}
-            {{- end }}
-            {{- end }}
+            {{- include "moses-chat-bot.extraEnv" (dict "ctx" . "component" .Values.env.backend "reserved" (list "MOSES_BASE_PATH" "MOSES_APP_SLUG" "MOSES_TENANT_ID" "MOSES_CHART_ID" "DATABASE_HOST" "DATABASE_PORT" "DATABASE_USER" "DATABASE_NAME" "DATABASE_PASSWORD" "DATABASE_URL" "CHAT_BOT_MASTER_KEY" "TELEGRAM_BOT_TOKEN" "TELEGRAM_WEBHOOK_SECRET")) | nindent 12 }}
           startupProbe:
             httpGet:
               path: /health
