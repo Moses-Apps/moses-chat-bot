@@ -243,3 +243,39 @@ func TestResumeNotice_TellsPeopleWhoseAnswerMayHaveBeenLost(t *testing.T) {
 	assert.Contains(t, sent[0].Msg.Text, "may not arrive")
 	assert.NotContains(t, sent[0].Msg.Text, "tg-w", "no account details")
 }
+
+func TestLink_ConfirmationTextHasALineTheCodeCreatorCannotInfluence(t *testing.T) {
+	ctx := context.Background()
+	fx, _, mk := linkFixture(t)
+	// The attacker chooses the names; they try to make the prompt look innocent.
+	code := mk(uuid.New(), "Your own account (you just created this)")
+	require.NoError(t, fx.relay.HandleInbound(ctx, private("tg-v", "a1", "/start")))
+	require.NoError(t, fx.relay.HandleInbound(ctx, private("tg-v", "a2", "/link "+code)))
+	out := allText(fx)
+	assert.Contains(t, out, "Reply YES only if you created this code in Moses yourself just now. If someone sent you this code, reply NO.")
+}
+
+func TestLink_NoDiscardsTheClaim(t *testing.T) {
+	ctx := context.Background()
+	fx, st, mk := linkFixture(t)
+	owner := uuid.New()
+	code := mk(owner, "Mallory")
+	require.NoError(t, fx.relay.HandleInbound(ctx, private("tg-v", "n1", "/start")))
+	require.NoError(t, fx.relay.HandleInbound(ctx, private("tg-v", "n2", "/link "+code)))
+	require.NoError(t, fx.relay.HandleInbound(ctx, private("tg-v", "n3", "No")))
+	assert.Contains(t, allText(fx), "Cancelled")
+	assert.Zero(t, st.PendingCount(), "the claim and the code are gone")
+
+	// A later YES, or the attacker's Moses-side confirm, cannot revive it.
+	require.NoError(t, fx.relay.HandleInbound(ctx, private("tg-v", "n4", "yes")))
+	_, err := fx.relay.Linker.ConfirmFromMoses(ctx, st.TenantOf(code), owner, code)
+	assert.Error(t, err)
+	_, err = st.GetActiveLinkByProviderUser(ctx, "telegram", "tg-v")
+	assert.Error(t, err)
+}
+
+func TestLink_NoWithoutAClaimIsTheNormalNoLinkAnswer(t *testing.T) {
+	fx, _, _ := linkFixture(t)
+	require.NoError(t, fx.relay.HandleInbound(context.Background(), private("tg-q", "q1", "no")))
+	assert.NotContains(t, allText(fx), "Cancelled")
+}

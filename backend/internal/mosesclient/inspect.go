@@ -90,10 +90,13 @@ func (c *Client) InspectKey(ctx context.Context) (*KeyInfo, error) {
 		} `json:"tools"`
 	}
 	if err := c.doJSON(treq, &tools); err != nil {
-		if errors.Is(err, ErrUnauthorized) {
-			return nil, err
+		// Only a definite 403 (a narrow key may not list tools) is a limit.
+		// Every transient fault (network, timeout, 5xx, draining) fails closed,
+		// like the owner call: nothing is stored on a guess.
+		if errors.Is(err, ErrForbidden) {
+			return info, nil // reported as unchecked
 		}
-		return info, nil // unverifiable: reported as such
+		return nil, err
 	}
 	info.ToolsChecked = true
 	for _, t := range tools.Tools {

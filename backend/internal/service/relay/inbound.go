@@ -524,6 +524,12 @@ func (i *Inbound) handleUnlinked(
 		i.replyUnlinked(ctx, msg, i.claimLink(ctx, msg, cmd.Args[0], logger))
 		return nil
 	}
+	if strings.EqualFold(strings.TrimSpace(msg.Text), "no") {
+		if err := i.Linker.DiscardClaim(ctx, msg.Provider, msg.ProviderUserID); err == nil {
+			i.replyUnlinked(ctx, msg, "Cancelled. Nothing was linked and the code is discarded. If someone sent you that code, do not use codes from others.")
+			return nil
+		}
+	}
 	if isYes(msg.Text) {
 		if reply, ok := i.confirmLink(ctx, msg, logger); ok {
 			i.replyUnlinked(ctx, msg, reply)
@@ -566,7 +572,7 @@ func (i *Inbound) claimLink(
 
 Only say yes if you created this code yourself, in your own Moses. If someone else gave you this code, do not continue: they could read everything you write here.
 
-Reply YES within 5 minutes to continue. Ignore this message to cancel.`, deref(pl.MosesUserName, "unnamed account"), deref(pl.WorkspaceName, "unnamed workspace"))
+Reply YES only if you created this code in Moses yourself just now. If someone sent you this code, reply NO.\n\nYou have 5 minutes; if you do nothing, the code is discarded.`, deref(pl.MosesUserName, "unnamed account"), deref(pl.WorkspaceName, "unnamed workspace"))
 }
 
 // confirmLink handles the chat's own "yes" for a code this account claimed. ok is

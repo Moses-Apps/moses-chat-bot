@@ -78,13 +78,41 @@ func TestInspectKey_FlagsAKeyThatCanDoMoreThanChat(t *testing.T) {
 	assert.ElementsMatch(t, []string{"moses_create", "moses_execute_ticket"}, info.PrivilegedTools)
 }
 
-func TestInspectKey_ToolsProbeFailureIsALimitNotARefusal(t *testing.T) {
-	for _, tools := range []func(http.ResponseWriter){status(403), status(404), status(500)} {
+func TestInspectKey_OnlyADefinite403OnTheToolListIsALimit(t *testing.T) {
+	f := &fakeMoses{chat: ok(`{}`), keys: ok(keysBody), tools: status(403)}
+	info, err := f.server(t).InspectKey(context.Background())
+	require.NoError(t, err)
+	assert.False(t, info.ToolsChecked, "a definite 403: a narrow key may not list tools; reported as unchecked")
+}
+
+func TestInspectKey_TransientFaultsOnTheToolListFailClosed(t *testing.T) {
+	restart := func(w http.ResponseWriter) {
+		w.Header().Set("X-Moses-Phase", "draining")
+		w.WriteHeader(503)
+		_, _ = w.Write([]byte(`{"code":"server_restarting","retry_safe":true,"outcome":"not_started"}`))
+	}
+	for name, tools := range map[string]func(http.ResponseWriter){"500": status(500), "502": status(502), "404": status(404), "restarting": restart} {
 		f := &fakeMoses{chat: ok(`{}`), keys: ok(keysBody), tools: tools}
 		info, err := f.server(t).InspectKey(context.Background())
-		require.NoError(t, err)
-		assert.False(t, info.ToolsChecked, "unverifiable must be reported as unverified")
+		assert.Error(t, err, name)
+		assert.Nil(t, info, name)
 	}
+	// A network error mid-inspection (server gone after the owner call).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/mcp/tools":
+			hj, _ := w.(http.Hijacker)
+			conn, _, _ := hj.Hijack()
+			_ = conn.Close()
+		case "/api/v1/mcp/keys":
+			_, _ = w.Write([]byte(keysBody))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	_, err := NewClient(srv.URL, BearerAuth{Token: "k"}).InspectKey(context.Background())
+	assert.Error(t, err, "network error")
 }
 
 func TestInspectKey_RefusalsAndOwnerUnknown(t *testing.T) {

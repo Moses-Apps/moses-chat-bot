@@ -250,3 +250,18 @@ func TestUnlink_OnlyTheOwnerCan(t *testing.T) {
 	assert.True(t, errors.Is(r.l.Unlink(ctx, tenant, victim, out.Linked.ID), ErrLinkNotFound), "another user cannot unlink it")
 	require.NoError(t, r.l.Unlink(ctx, tenant, attacker, out.Linked.ID))
 }
+
+func TestDiscardClaim_RemovesTheCodeAndNothingElseOfTheClaimant(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t)
+	code := r.code(t, attacker, "Mallory")
+	r.l.RegisterKnown("telegram", "tg-v")
+	_, err := r.l.ClaimCode(ctx, code, "telegram", "tg-v", "V")
+	require.NoError(t, err)
+
+	require.NoError(t, r.l.DiscardClaim(ctx, "telegram", "tg-v"))
+	assert.Zero(t, r.st.PendingCount())
+	assert.True(t, errors.Is(r.l.DiscardClaim(ctx, "telegram", "tg-v"), ErrNothingToConfirm), "nothing left to discard")
+	_, err = r.l.ConfirmFromMoses(ctx, tenant, attacker, code)
+	assert.Error(t, err)
+}

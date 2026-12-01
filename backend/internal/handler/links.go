@@ -364,13 +364,13 @@ func keyAnswer(info *mosesclient.KeyInfo, err error, viewer, viewerTenant uuid.U
 			"The bot could not establish whose key that is, so it will not store it. Create a new key in your own Moses (Settings, API keys) and paste it."
 	case errors.Is(err, mosesclient.ErrServerRestarting):
 		return http.StatusServiceUnavailable, "moses_updating",
-			"Moses is restarting for an update. Try again in a minute."
+			"Moses could not check this key right now (it is restarting for an update). Try again in a moment."
 	default:
 		return http.StatusBadGateway, "moses_unavailable",
-			"Moses did not answer just now, so the key could not be checked. Try again in a moment."
+			"Moses could not check this key right now. Try again in a moment."
 	}
 	if info == nil {
-		return http.StatusBadGateway, "moses_unavailable", "Moses did not answer just now, so the key could not be checked. Try again in a moment."
+		return http.StatusBadGateway, "moses_unavailable", "Moses could not check this key right now. Try again in a moment."
 	}
 	if info.OwnerID != viewer {
 		return http.StatusBadRequest, "key_owner_mismatch", ownerMismatchMsg

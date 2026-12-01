@@ -368,6 +368,19 @@ func (l *Linker) ConfirmFromMoses(ctx context.Context, tenantID, mosesUserID uui
 	return l.finish(ctx, code, pl)
 }
 
+// DiscardClaim is the chat account's own "no" (or a cancelled claim): the code and
+// its claim are deleted, so neither side can complete it.
+func (l *Linker) DiscardClaim(ctx context.Context, provider, providerUserID string) error {
+	pl, err := l.store.GetPendingLinkByClaimant(ctx, provider, providerUserID)
+	if err != nil {
+		if db.IsNoRows(err) {
+			return ErrNothingToConfirm
+		}
+		return fmt.Errorf("linker: find claim: %w", err)
+	}
+	return l.store.DeletePendingLink(ctx, pl.TenantID, pl.Code)
+}
+
 // RejectFromMoses drops a claimed (or unclaimed) code: "that is not me".
 func (l *Linker) RejectFromMoses(ctx context.Context, tenantID, mosesUserID uuid.UUID, code string) error {
 	pl, err := l.store.GetPendingLinkByCode(ctx, tenantID, code)
