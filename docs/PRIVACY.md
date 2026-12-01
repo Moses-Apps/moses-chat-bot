@@ -14,6 +14,15 @@ What moses-chat-bot stores about you, where, and for how long. Version 0.2.0.
 | Per-chat settings (notification toggles, autopilot defaults) | Today: `localStorage` in your browser. Cross-device sync is on the roadmap. | n/a (your browser). | Until you clear your browser storage. |
 | Audit metadata: timestamps, attachment file IDs, error strings | `chat_relay_messages.metadata` (JSONB), `*.occurred_at`, `chat_relay_links.last_used_at`. | Plaintext. | Same as message text. |
 
+## What leaves Moses
+
+The bot sends Moses Manager's answers to Telegram, and Telegram's servers see
+them (they are not end-to-end encrypted). Anything Manager prints in an answer,
+including text from a tool result or a file, can reach Telegram. Only the
+assistant's own answer text is sent; tool payloads, thinking text and approval
+prompts are not. Unlinking deletes the stored key, but the relay messages stay
+until the retention sweep removes them (30 days by default).
+
 ## What the bot does **not** store
 
 - **Raw Telegram credentials.** The bot uses the bot token your tenant admin

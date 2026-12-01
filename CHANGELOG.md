@@ -11,7 +11,7 @@ Platform-compatibility and security release. Not published; local branch only.
 - The linking flow works on the apps origin. The browser used to call the Moses
   API (`/auth/me`, `POST /api/v1/api-keys`) from the app origin, where there is no
   Moses session, so every step failed. The admin UI now talks only to this app's
-  backend; the person creates a `moses-manager-full` key in Moses (Settings, API
+  backend; the person creates an `external-minimal` key in Moses (Settings, API
   keys) and pastes it; the backend checks it with Moses before storing it.
 - The admin UI is authenticated by the gateway identity (`X-Moses-User-ID`,
   `X-Moses-Tenant-ID`, `X-Moses-App-Role`) instead of a cookie it never received.
@@ -40,6 +40,23 @@ Platform-compatibility and security release. Not published; local branch only.
   report-only content policy; no third-party requests.
 - Chart: no service-account token, non-root numeric users, read-only root
   filesystem, dropped capabilities, seccomp; secrets reach only the backend.
+
+### Follow-up (independent review)
+- **Key profile.** Wizard, README and errors now ask for an `external-minimal` key
+  (30 days), explain why a broader key is dangerous, and the bot refuses a key whose
+  tool list shows Manager-only tools; when the list cannot be read it says so.
+- **Key owner.** The bot reads the pasted key's owner (read-only, with the key
+  itself) and refuses a key that is not the viewer's, or from another workspace;
+  the verified owner is stored with the link (schema 007).
+- **Link CSRF.** A code is claimed by one chat account; the chat reply names the
+  Moses account and workspace and needs YES; the Moses page shows the claiming
+  account and needs a confirmation; the link is created only when both are
+  done, and the code is single-use.
+- Group chats are refused; key expiry is reported as "expired or revoked" and a
+  mid-chat 401/403 marks the link `needs_new_key`; a daily cap per person; answers
+  capped at 20 000 characters; only answer text is forwarded (allow-list); a
+  restart notice for unanswered messages; telegram error redaction keeps the cause;
+  removed the stale `.eslintrc.cjs`; non-database tests for every link-ownership rule.
 
 ### Added
 - Restart handling: waits and retries a retry-safe `server_restarting` refusal a

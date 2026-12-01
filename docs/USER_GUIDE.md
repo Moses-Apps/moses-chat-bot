@@ -23,8 +23,9 @@ Prerequisites:
    ![Dashboard with no links](../screenshots/dashboard.png)
 
 2. In Moses open **Settings, API keys** and create a key with the profile
-   `moses-manager-full` and the longest lifetime (90 days). Copy it: Moses shows
-   it once.
+   `external-minimal` and a lifetime of 30 days (or shorter). Copy it: Moses shows
+   it once. Do not pick a broader profile: the bot refuses keys it can see are broader,
+   and a broad key stored by a chat bot is a bigger risk than the bot needs.
 
 3. Back in **Chat Bot Bridge** click **Link new chat**, pick **Telegram**, click
    **Continue**, paste the key and click **Generate code**. The bot checks the key
@@ -41,13 +42,15 @@ Prerequisites:
 
 5. Send `/start` once to register your Telegram user.
 
-6. Send `/link 123456` (replace with your code). The bot confirms:
+6. Send `/link 123456` (replace with your code). The bot answers with the Moses
+   account and workspace the code belongs to and asks you to reply **YES**. Check
+   the name: only continue if it is your own account.
 
-   ```text
-   Linked successfully. Talk to me anytime.
-   ```
+7. Reply `YES`. Then, in the Moses page, check that the Telegram account shown
+   is yours and click **Yes, this is my account**. Both sides must confirm; only
+   then the bot says it is linked.
 
-7. Back in the bot's web UI, the new link appears in your dashboard. You can
+8. Back in the bot's web UI, the new link appears in your dashboard. You can
    open it for chat history and settings.
 
    ![Link detail](../screenshots/link-detail.png)

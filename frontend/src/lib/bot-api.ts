@@ -18,14 +18,30 @@ export interface CreateLinkCodeResponse {
   code: string;
   /** ISO-8601 timestamp when this code expires. */
   expiresAt: string;
+  /** False when the bot could not check how much the key can do. */
+  profileChecked: boolean;
 }
 
-export type LinkCodeStatus = 'pending' | 'completed' | 'expired';
+/**
+ * pending: nobody claimed the code yet. claimed: a chat account did and the Moses
+ * user must recognise it. waiting: Moses confirmed, the chat account's own yes is
+ * still missing. completed / expired as named.
+ */
+export type LinkCodeStatus = 'pending' | 'claimed' | 'waiting' | 'completed' | 'expired';
+
+/** The chat account that claimed a code. */
+export interface LinkClaim {
+  provider: string;
+  providerUserId: string;
+  providerName: string;
+}
 
 export interface PollLinkCodeResponse {
   status: LinkCodeStatus;
   /** Present only when status === 'completed'. */
   linkId?: string;
+  /** Present when a chat account claimed the code. */
+  claim?: LinkClaim;
 }
 
 export interface Link {
@@ -108,6 +124,17 @@ export async function pollLinkCode(code: string): Promise<PollLinkCodeResponse> 
     `/links/codes/${encodeURIComponent(code)}`,
   );
   return data;
+}
+
+/** Confirm, as the Moses user, that the chat account which claimed the code is yours. */
+export async function confirmLinkCode(code: string): Promise<PollLinkCodeResponse> {
+  const { data } = await api.post<PollLinkCodeResponse>(`/links/codes/${encodeURIComponent(code)}/confirm`, {});
+  return data;
+}
+
+/** Reject the claim: "that chat account is not mine". Drops the code. */
+export async function rejectLinkCode(code: string): Promise<void> {
+  await api.post(`/links/codes/${encodeURIComponent(code)}/reject`, {});
 }
 
 /** List the active links for the current user. */

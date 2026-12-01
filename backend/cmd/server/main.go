@@ -135,6 +135,8 @@ func main() {
 			// Cost control: model turns per chat per minute (BYOK tokens are
 			// the person's money). 0 or unset = the relay default (20).
 			MaxInboundPerMinute: envInt("BOT_MAX_INBOUND_PER_MINUTE"),
+			// Daily cap per Moses user, counted from stored rows (default 300).
+			MaxInboundPerDay: envInt("BOT_MAX_INBOUND_PER_DAY"),
 		},
 	)
 	inbound.SetBackgroundContext(ctx)
@@ -178,6 +180,15 @@ func main() {
 	if _, err := botConfigSvc.LoadAtStartup(ctx, os.Getenv("TELEGRAM_BOT_TOKEN"), os.Getenv("TELEGRAM_WEBHOOK_SECRET")); err != nil {
 		log.Fatalf("telegram bot config load: %v", err)
 	}
+	// In-flight waits and follow-up watchers do not survive a restart: tell the
+	// people whose last message may have gone unanswered.
+	if botConfigSvc.ActiveAdapter() != nil {
+		go func() {
+			if n := inbound.ResumeNotice(ctx); n > 0 {
+				logger.Info("told people their last answer may have been lost in the restart", slog.Int("count", n))
+			}
+		}()
+	}
 	if botConfigSvc.ActiveAdapter() == nil {
 		logger.Warn("no telegram bot connected; a tenant admin can connect one via the in-app wizard")
 	}
@@ -210,8 +221,8 @@ func main() {
 
 	protected := http.NewServeMux()
 	linksHandler := handler.NewLinks(link, store)
-	linksHandler.ProbeKey = func(ctx context.Context, key string) error {
-		return mosesclient.NewClient(mosesBase, mosesclient.BearerAuth{Token: key}).ProbeChatAccess(ctx)
+	linksHandler.Inspect = func(ctx context.Context, key string) (*mosesclient.KeyInfo, error) {
+		return mosesclient.NewClient(mosesBase, mosesclient.BearerAuth{Token: key}).InspectKey(ctx)
 	}
 	linksHandler.Register(protected)
 	mux.Handle("/api/v1/links/", requireViewer(protected))

@@ -79,6 +79,8 @@ type InboundStore interface {
 	UpdateConversationID(ctx context.Context, linkID uuid.UUID, providerChatID string, conversationID uuid.UUID) error
 	ClearConversationID(ctx context.Context, linkID uuid.UUID, providerChatID string) error
 	TouchLastUsed(ctx context.Context, tenantID uuid.UUID, id uuid.UUID) error
+	CountInboundSince(ctx context.Context, tenantID, mosesUserID uuid.UUID, since time.Time) (int, error)
+	ListLinksAwaitingAnswer(ctx context.Context, since time.Time) ([]db.ChatRelayLink, error)
 }
 
 // Compile-time guarantee that the concrete *db.Store satisfies the
@@ -159,6 +161,10 @@ type InboundOpts struct {
 	// user's money; one chat must not drain them). Default 20.
 	MaxInboundPerMinute int
 
+	// MaxInboundPerDay caps model turns per Moses user per rolling 24 hours,
+	// counted from the stored relay rows so a restart does not reset it. Default 300.
+	MaxInboundPerDay int
+
 	// Sleep waits d or until ctx ends. Default: a real timer. Tests inject a
 	// recorder so nothing depends on wall-clock time.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -186,6 +192,7 @@ type Inbound struct {
 	MaxPollBackoff      time.Duration
 	FollowUpWindow      time.Duration
 	MaxInboundPerMinute int
+	MaxInboundPerDay    int
 	Sleep               func(ctx context.Context, d time.Duration) error
 	Now                 func() time.Time
 
@@ -238,6 +245,7 @@ func NewInbound(
 		MaxPollBackoff:      orDefaultDur(opts.MaxPollBackoff, 30*time.Second),
 		FollowUpWindow:      orDefaultDur(opts.FollowUpWindow, 20*time.Minute),
 		MaxInboundPerMinute: orDefaultInt(opts.MaxInboundPerMinute, 20),
+		MaxInboundPerDay:    orDefaultInt(opts.MaxInboundPerDay, 300),
 		Sleep:               opts.Sleep,
 		Now:                 opts.Now,
 		follows:             map[string]*followUp{},
@@ -297,6 +305,15 @@ func (i *Inbound) HandleInbound(ctx context.Context, msg provider.InboundMessage
 		slog.String("provider_user_id", msg.ProviderUserID),
 		slog.String("provider_message_id", msg.ProviderMessageID),
 	)
+
+	// The bot acts only in a private chat with the linked person. A group (or
+	// channel, or anything that is not the person's own 1:1 chat) gets one
+	// sentence and nothing else: no link, account or state information, and the
+	// message never reaches Moses under anyone's key.
+	if !isPrivateChat(msg) {
+		i.replyUnlinked(ctx, msg, "I only talk in a private chat. Message me directly.")
+		return nil
+	}
 
 	// Parse the command up front — /start and /link are BOOTSTRAP commands
 	// that must work before any link exists (/link is what creates one).
@@ -467,9 +484,26 @@ func (i *Inbound) handleLinkCommand(
 	return i.replyText(ctx, link, "You're already linked. Send `/unlink` first if you want to relink to a different account.")
 }
 
+// isPrivateChat reports whether the message arrived in the sender's own 1:1
+// chat. Fail closed: a provider that says "private" must also address the chat
+// by the sender's own id (Telegram: chat id == user id in a private chat).
+func isPrivateChat(msg provider.InboundMessage) bool {
+	if msg.ChatType != "" && msg.ChatType != "private" {
+		return false
+	}
+	if msg.Provider == "telegram" && msg.ProviderChatID != msg.ProviderUserID {
+		return false
+	}
+	return true
+}
+
+// isYes reports whether the text is the one-word confirmation.
+func isYes(text string) bool {
+	return strings.EqualFold(strings.TrimSpace(text), "yes")
+}
+
 // handleUnlinked processes a message from a provider user with no active
-// link. Only the bootstrap commands /start and /link are actionable —
-// /link is what mints the link. Anything else gets linking instructions.
+// link. Only /start, /link <code> and the confirming "yes" are actionable.
 func (i *Inbound) handleUnlinked(
 	ctx context.Context,
 	msg provider.InboundMessage,
@@ -479,31 +513,38 @@ func (i *Inbound) handleUnlinked(
 ) error {
 	if parseErr == nil && cmd.Verb == "/start" {
 		i.Linker.RegisterKnown(msg.Provider, msg.ProviderUserID)
-		i.replyUnlinked(ctx, msg, "Welcome! Generate a 6-digit code in your Moses chat-bot app, then send `/link <code>` here to connect this chat to your Moses account.")
+		i.replyUnlinked(ctx, msg, "Welcome! Create a code in the Chat Bot Bridge app in Moses, then send `/link <code>` here. Only send a code you created yourself: anyone who gives you a code is asking you to connect your messages to THEIR Moses account.")
 		return nil
 	}
 	if parseErr == nil && cmd.Verb == "/link" {
 		if len(cmd.Args) == 0 {
-			i.replyUnlinked(ctx, msg, "Usage: `/link <code>`. Generate the 6-digit code in your Moses chat-bot app first.")
+			i.replyUnlinked(ctx, msg, "Usage: `/link <code>`. Create the code in the Chat Bot Bridge app in Moses first.")
 			return nil
 		}
-		i.replyUnlinked(ctx, msg, i.completeLink(ctx, msg, cmd.Args[0], logger))
+		i.replyUnlinked(ctx, msg, i.claimLink(ctx, msg, cmd.Args[0], logger))
 		return nil
+	}
+	if isYes(msg.Text) {
+		if reply, ok := i.confirmLink(ctx, msg, logger); ok {
+			i.replyUnlinked(ctx, msg, reply)
+			return nil
+		}
 	}
 	i.sendNoLinkReply(ctx, msg)
 	return nil
 }
 
-// completeLink runs the /link code-claim for a not-yet-linked provider user
-// and returns the user-facing reply. linker.CompleteLink does the real work
-// (known-user gate, lockout, code validation, pending→link copy).
-func (i *Inbound) completeLink(
+// claimLink runs /link <code> for a not-yet-linked provider user. It binds
+// NOTHING: it names the Moses account and workspace the code belongs to and asks
+// the person to confirm. The link goes live only after this chat's own "YES" AND
+// the code owner's confirmation in Moses.
+func (i *Inbound) claimLink(
 	ctx context.Context,
 	msg provider.InboundMessage,
 	code string,
 	logger *slog.Logger,
 ) string {
-	link, err := i.Linker.CompleteLink(ctx, code, msg.Provider, msg.ProviderUserID)
+	pl, err := i.Linker.ClaimCode(ctx, code, msg.Provider, msg.ProviderUserID, msg.ProviderUserName)
 	if err != nil {
 		switch {
 		case errors.Is(err, linker.ErrUnknownUser):
@@ -511,18 +552,51 @@ func (i *Inbound) completeLink(
 		case errors.Is(err, linker.ErrLockedOut):
 			return "Too many failed attempts. Please wait a few minutes, then try again."
 		case errors.Is(err, linker.ErrInvalidCode):
-			return "That code is invalid. Generate a fresh one in your Moses chat-bot app and send `/link <code>` again."
+			return "That code is invalid. Create a fresh one in the Chat Bot Bridge app in Moses and send `/link <code>` again."
 		case errors.Is(err, linker.ErrExpired):
-			return "That code has expired — codes last 60 seconds. Generate a fresh one and send `/link <code>` again."
+			return "That code has expired (codes last 60 seconds). Create a fresh one and send `/link <code>` again."
 		case errors.Is(err, linker.ErrAlreadyLinked):
-			return "This Telegram account is already linked. Send `/unlink` first to relink to a different account."
+			return "This Telegram account is already linked. Send `/unlink` first to link a different account."
 		default:
-			logger.Error("complete link", slog.String("err", err.Error()))
-			return "Something went wrong linking your account. Please try again in a moment."
+			logger.Error("claim link", slog.String("err", err.Error()))
+			return "Something went wrong. Please try again in a moment."
 		}
 	}
-	logger.Info("link completed via /link", slog.String("link_id", link.ID.String()))
-	return "Linked! You can now message Moses from this chat — send anything to talk to your Moses Manager."
+	return fmt.Sprintf(`Link this Telegram account to the Moses account "%s" in workspace "%s"?
+
+Only say yes if you created this code yourself, in your own Moses. If someone else gave you this code, do not continue: they could read everything you write here.
+
+Reply YES within 5 minutes to continue. Ignore this message to cancel.`, deref(pl.MosesUserName, "unnamed account"), deref(pl.WorkspaceName, "unnamed workspace"))
+}
+
+// confirmLink handles the chat's own "yes" for a code this account claimed. ok is
+// false when there is nothing to confirm (the normal no-link answer follows).
+func (i *Inbound) confirmLink(ctx context.Context, msg provider.InboundMessage, logger *slog.Logger) (string, bool) {
+	out, err := i.Linker.ConfirmFromProvider(ctx, msg.Provider, msg.ProviderUserID)
+	if err != nil {
+		switch {
+		case errors.Is(err, linker.ErrNothingToConfirm):
+			return "", false
+		case errors.Is(err, linker.ErrExpired):
+			return "That code has expired. Create a fresh one in the Chat Bot Bridge app in Moses and send `/link <code>` again.", true
+		default:
+			logger.Error("confirm link", slog.String("err", err.Error()))
+			return "Something went wrong. Please try again in a moment.", true
+		}
+	}
+	if out.Linked != nil {
+		logger.Info("link completed", slog.String("link_id", out.Linked.ID.String()))
+		return fmt.Sprintf(`Linked to "%s" in workspace "%s". Send me anything to talk to Moses Manager. If this is not what you wanted, send /unlink.`,
+			deref(out.Pending.MosesUserName, "your account"), deref(out.Pending.WorkspaceName, "your workspace")), true
+	}
+	return "Thanks. One more step: open the Chat Bot Bridge app in Moses and confirm that this Telegram account may link. Until you do, nothing is connected.", true
+}
+
+func deref(s *string, fallback string) string {
+	if s == nil || strings.TrimSpace(*s) == "" {
+		return fallback
+	}
+	return *s
 }
 
 // replyText is the shared helper every command branch funnels through to
@@ -583,6 +657,19 @@ func (i *Inbound) dispatchToMM(
 		return nil
 	}
 
+	if i.MaxInboundPerDay > 0 {
+		n, cerr := i.Store.CountInboundSince(ctx, link.TenantID, link.MosesUserID, i.Now().Add(-24*time.Hour))
+		if cerr != nil {
+			logger.Warn("daily count failed; allowing this turn", slog.String("err", cerr.Error()))
+		} else if n > i.MaxInboundPerDay { // the message being handled is already stored
+			logger.Warn("daily cap reached", slog.Int("per_day", i.MaxInboundPerDay))
+			_, _ = i.Sender.SendToLink(ctx, link, provider.OutboundMessage{
+				Text: fmt.Sprintf("You have reached the daily limit of %d messages to Moses through this chat. It resets as older messages age past 24 hours; you can keep working in Moses itself.", i.MaxInboundPerDay),
+			}, nil)
+			return nil
+		}
+	}
+
 	// A new message ends any follow-up watcher on this chat: this turn's own
 	// wait delivers its answer.
 	i.cancelFollowUp(link.ID, msg.ProviderChatID)
@@ -616,8 +703,8 @@ func (i *Inbound) dispatchToMM(
 			Source: "chat-bot-bridge",
 		})
 		if err != nil {
-			if errors.Is(err, mosesclient.ErrUnauthorized) {
-				i.handleUnauthorized(ctx, link, logger)
+			if isKeyFailure(err) {
+				i.handleKeyFailure(ctx, link, err, logger)
 				return err
 			}
 			return fmt.Errorf("relay: create conversation: %w", err)
@@ -635,8 +722,8 @@ func (i *Inbound) dispatchToMM(
 	// baseline is the zero time, so any assistant message qualifies.
 	baseline, err := i.latestMessageTime(ctx, chatClient, conversationID)
 	if err != nil {
-		if errors.Is(err, mosesclient.ErrUnauthorized) {
-			i.handleUnauthorized(ctx, link, logger)
+		if isKeyFailure(err) {
+			i.handleKeyFailure(ctx, link, err, logger)
 			return err
 		}
 		// A non-fatal baseline read failure (transient 5xx, fresh
@@ -651,8 +738,8 @@ func (i *Inbound) dispatchToMM(
 		ConversationID: conversationID.String(),
 	}, logger)
 	if err != nil {
-		if errors.Is(err, mosesclient.ErrUnauthorized) {
-			i.handleUnauthorized(ctx, link, logger)
+		if isKeyFailure(err) {
+			i.handleKeyFailure(ctx, link, err, logger)
 			return err
 		}
 		logger.Error("start MM turn failed", slog.String("err", err.Error()))
@@ -663,8 +750,8 @@ func (i *Inbound) dispatchToMM(
 
 	reply, repliedAt, err := i.pollForReply(ctx, chatClient, link, conversationID, baseline, logger)
 	if err != nil {
-		if errors.Is(err, mosesclient.ErrUnauthorized) {
-			i.handleUnauthorized(ctx, link, logger)
+		if isKeyFailure(err) {
+			i.handleKeyFailure(ctx, link, err, logger)
 			return err
 		}
 		if errors.Is(err, errPollTimeout) {
@@ -680,7 +767,7 @@ func (i *Inbound) dispatchToMM(
 		return err
 	}
 
-	if _, err := i.Sender.SendToLink(ctx, link, provider.OutboundMessage{Text: reply}, &conversationID); err != nil {
+	if _, err := i.Sender.SendToLink(ctx, link, provider.OutboundMessage{Text: capReply(reply)}, &conversationID); err != nil {
 		logger.Error("deliver MM reply failed", slog.String("err", err.Error()))
 		return err
 	}
@@ -814,7 +901,7 @@ func (i *Inbound) pollForReply(
 	for {
 		msgs, err := chatClient.GetConversationMessages(pollCtx, conversationID, 50)
 		if err != nil {
-			if errors.Is(err, mosesclient.ErrUnauthorized) {
+			if isKeyFailure(err) {
 				return "", time.Time{}, err
 			}
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -839,24 +926,40 @@ func (i *Inbound) pollForReply(
 	}
 }
 
-// isPlatformNotice reports whether the PLATFORM wrote the row (a status
-// notice, a relayed hand-off update): role system, or an assistant row that
-// carries metadata.source. Real assistant answers carry no metadata.source.
-// Mirrors the platform's ChatMessage.IsPlatformNotice.
-func isPlatformNotice(m mosesclient.ChatMessage) bool {
-	if m.Role == "system" {
-		return true
+// MaxReplyRunes caps one answer sent to the chat (about five Telegram messages).
+// What is cut is said, with a pointer to Moses.
+const MaxReplyRunes = 20000
+
+func capReply(text string) string {
+	r := []rune(text)
+	if len(r) <= MaxReplyRunes {
+		return text
 	}
-	if m.Role != "assistant" || len(m.Metadata) == 0 {
+	return string(r[:MaxReplyRunes]) + fmt.Sprintf("\n\n[Answer cut after %d of %d characters. Open the conversation in Moses for the rest.]", MaxReplyRunes, len(r))
+}
+
+// isAnswer is an ALLOW-list: only the assistant's own answer text goes to the
+// chat. Everything else is dropped: system and tool rows, platform-written rows
+// (approval prompts, status and hand-off notices carry metadata.source), prompts
+// the platform injected as user rows, empty or unreadable rows. Tool-call
+// payloads and thinking text live in metadata and are never read. The one
+// platform-written row that IS an answer is marked answers_turn (the platform's
+// own IsPlatformNotice makes the same exception).
+func isAnswer(m mosesclient.ChatMessage) bool {
+	if m.Role != "assistant" || strings.TrimSpace(m.Content) == "" {
 		return false
 	}
+	if len(m.Metadata) == 0 {
+		return true
+	}
 	var meta struct {
-		Source string `json:"source"`
+		Source      string `json:"source"`
+		AnswersTurn bool   `json:"answers_turn"`
 	}
 	if json.Unmarshal(m.Metadata, &meta) != nil {
 		return false
 	}
-	return strings.TrimSpace(meta.Source) != ""
+	return strings.TrimSpace(meta.Source) == "" || meta.AnswersTurn
 }
 
 // assistantRepliesAfter returns, in order, the real assistant answers strictly
@@ -864,7 +967,7 @@ func isPlatformNotice(m mosesclient.ChatMessage) bool {
 func assistantRepliesAfter(msgs []mosesclient.ChatMessage, baseline time.Time) []mosesclient.ChatMessage {
 	var out []mosesclient.ChatMessage
 	for _, m := range msgs {
-		if m.Role != "assistant" || isPlatformNotice(m) || !m.CreatedAt.After(baseline) {
+		if !isAnswer(m) || !m.CreatedAt.After(baseline) {
 			continue
 		}
 		out = append(out, m)
@@ -944,8 +1047,8 @@ func (i *Inbound) startFollowUp(
 		for {
 			msgs, err := chatClient.GetConversationMessages(ctx, conversationID, 50)
 			if err != nil {
-				if errors.Is(err, mosesclient.ErrUnauthorized) {
-					i.handleUnauthorized(ctx, &linkCopy, logger)
+				if isKeyFailure(err) {
+					i.handleKeyFailure(ctx, &linkCopy, err, logger)
 					return
 				}
 				if ctx.Err() != nil {
@@ -954,7 +1057,7 @@ func (i *Inbound) startFollowUp(
 				logger.Warn("follow-up poll error; backing off", slog.String("err", err.Error()))
 			} else {
 				for _, m := range assistantRepliesAfter(msgs, baseline) {
-					if _, serr := i.Sender.SendToLink(ctx, &linkCopy, provider.OutboundMessage{Text: m.Content}, &conversationID); serr != nil {
+					if _, serr := i.Sender.SendToLink(ctx, &linkCopy, provider.OutboundMessage{Text: capReply(m.Content)}, &conversationID); serr != nil {
 						logger.Warn("follow-up delivery failed", slog.String("err", serr.Error()))
 					}
 					baseline = m.CreatedAt
@@ -976,16 +1079,24 @@ func followUpInterval(poll time.Duration) time.Duration {
 	return poll
 }
 
-// handleUnauthorized marks the link inactive and tells the user to relink.
-// Best-effort: persist-failures are logged but do not propagate so the
-// user always sees the friendly message.
-func (i *Inbound) handleUnauthorized(ctx context.Context, link *db.ChatRelayLink, logger *slog.Logger) {
-	if err := i.Store.DeactivateLink(ctx, link.TenantID, link.ID, "platform_401"); err != nil {
-		logger.Warn("deactivate link", slog.String("err", err.Error()))
+// isKeyFailure: the platform refused the person's key (401: expired, revoked or
+// never valid) or the key's owner may no longer use chat (403).
+func isKeyFailure(err error) bool {
+	return errors.Is(err, mosesclient.ErrUnauthorized) || errors.Is(err, mosesclient.ErrForbidden)
+}
+
+// handleKeyFailure marks the link "needs a new key" (the stored key is wiped by
+// the deactivation) and tells the person plainly. A 401 is reported as expired
+// OR revoked: the bot cannot tell them apart and keys do expire (7, 30 or 90 days).
+func (i *Inbound) handleKeyFailure(ctx context.Context, link *db.ChatRelayLink, err error, logger *slog.Logger) {
+	if derr := i.Store.DeactivateLink(ctx, link.TenantID, link.ID, "needs_new_key"); derr != nil {
+		logger.Warn("deactivate link", slog.String("err", derr.Error()))
 	}
-	_, _ = i.Sender.SendToLink(ctx, link, provider.OutboundMessage{
-		Text: "Your Moses key was revoked — please /unlink and re-link from the web UI.",
-	}, nil)
+	text := "Your Moses key has expired or been revoked (keys last 7, 30 or 90 days). Create a new one in Moses, Settings, API keys, then link this chat again."
+	if errors.Is(err, mosesclient.ErrForbidden) {
+		text = "Moses says you are not allowed to chat with this key (your AI permission may have changed). Check with your workspace admin, then create a new key in Moses and link this chat again."
+	}
+	_, _ = i.Sender.SendToLink(ctx, link, provider.OutboundMessage{Text: text}, nil)
 }
 
 // replyUnlinked sends a plain-text reply to a provider user who has no link
@@ -1052,4 +1163,26 @@ func helpText() string {
 		"/help — show this list",
 		"Anything else: forwarded to Moses Manager.",
 	}, "\n")
+}
+
+// ResumeNotice tells people whose last message went unanswered when this process
+// started that an answer may not arrive here. In-flight waits and the follow-up
+// watchers live in memory and do not survive a restart; this is the honest
+// substitute. It returns how many people were told.
+func (i *Inbound) ResumeNotice(ctx context.Context) int {
+	links, err := i.Store.ListLinksAwaitingAnswer(ctx, i.Now().Add(-i.FollowUpWindow))
+	if err != nil {
+		i.Logger.Warn("resume notice: listing failed", slog.String("err", err.Error()))
+		return 0
+	}
+	n := 0
+	for idx := range links {
+		l := links[idx]
+		if _, serr := i.Sender.SendToLink(ctx, &l, provider.OutboundMessage{
+			Text: "I restarted while working on your last message, so its answer may not arrive here. Check the conversation in Moses, or send your message again.",
+		}, nil); serr == nil {
+			n++
+		}
+	}
+	return n
 }

@@ -16,10 +16,19 @@ vi.mock('@/lib/bot-api', async () => {
     pollLinkCode: vi.fn(),
     getTelegramInfo: vi.fn(),
     getViewer: vi.fn(),
+    confirmLinkCode: vi.fn(),
+    rejectLinkCode: vi.fn(),
   };
 });
 
-import { createLinkCode, pollLinkCode, getTelegramInfo, getViewer } from '@/lib/bot-api';
+import {
+  createLinkCode,
+  pollLinkCode,
+  getTelegramInfo,
+  getViewer,
+  confirmLinkCode,
+  rejectLinkCode,
+} from '@/lib/bot-api';
 import LinkNew from './LinkNew';
 
 const PLAINTEXT_KEY = 'mk_fake_key_that_must_never_leak';
@@ -56,6 +65,7 @@ function codeReady(): void {
   vi.mocked(createLinkCode).mockResolvedValueOnce({
     code: CODE,
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    profileChecked: true,
   });
 }
 
@@ -109,7 +119,12 @@ describe('<LinkNew />', () => {
     renderLinkNew();
     await toKeyStep();
     expect(screen.getByText(/settings, api keys/i)).toBeInTheDocument();
-    expect(screen.getByText(/moses-manager-full/)).toBeInTheDocument();
+    // The narrowest profile and a short lifetime, never the Manager-full key.
+    expect(screen.getByText(/external-minimal/)).toBeInTheDocument();
+    expect(screen.getByText(/30 days/)).toBeInTheDocument();
+    expect(screen.queryByText(/longest lifetime/i)).toBeNull();
+    // Why a broader key is dangerous, plainly.
+    expect(screen.getByText(/can also be used as a full Moses Manager key/i)).toBeInTheDocument();
     expect(screen.getByText(/approving held actions, switching autopilot/i)).toBeInTheDocument();
     // The key field is a password field and never autocompleted.
     const input = screen.getByLabelText(/your moses api key/i) as HTMLInputElement;
@@ -188,6 +203,60 @@ describe('<LinkNew />', () => {
     await waitFor(() => expect(screen.getByText(/code expired/i)).toBeInTheDocument());
     expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument();
     expect(screen.queryByText(/has been revoked/i)).toBeNull();
+  });
+
+  it('says plainly when the key\'s rights could not be checked', async () => {
+    vi.mocked(createLinkCode).mockResolvedValueOnce({
+      code: CODE,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      profileChecked: false,
+    });
+    vi.mocked(pollLinkCode).mockResolvedValue({ status: 'pending' });
+    renderLinkNew();
+    await pasteAndGenerate();
+    expect(await screen.findByText(/could not check how much this key can do/i)).toBeInTheDocument();
+  });
+
+  it('asks the Moses user to recognise the Telegram account that claimed the code', async () => {
+    codeReady();
+    vi.mocked(pollLinkCode).mockResolvedValue({
+      status: 'claimed',
+      claim: { provider: 'telegram', providerUserId: '777', providerName: 'Vic Tim (@vic)' },
+    });
+    vi.mocked(confirmLinkCode).mockResolvedValue({ status: 'waiting' });
+    renderLinkNew();
+    await pasteAndGenerate();
+    expect(await screen.findByText(/Vic Tim \(@vic\)/)).toBeInTheDocument();
+    expect(screen.getByText(/only confirm if this is your own telegram account/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /yes, this is my account/i }));
+    await waitFor(() => expect(confirmLinkCode).toHaveBeenCalledWith(CODE));
+    expect(await screen.findByText(/waiting for you to reply yes in telegram/i)).toBeInTheDocument();
+  });
+
+  it('rejecting a claim drops the code', async () => {
+    codeReady();
+    vi.mocked(pollLinkCode).mockResolvedValue({
+      status: 'claimed',
+      claim: { provider: 'telegram', providerUserId: '777', providerName: 'Stranger' },
+    });
+    vi.mocked(rejectLinkCode).mockResolvedValue(undefined);
+    renderLinkNew();
+    await pasteAndGenerate();
+    fireEvent.click(await screen.findByRole('button', { name: /no, not mine/i }));
+    await waitFor(() => expect(rejectLinkCode).toHaveBeenCalledWith(CODE));
+    await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).toBeInTheDocument());
+  });
+
+  it('has no axe violations in the claimed state', async () => {
+    codeReady();
+    vi.mocked(pollLinkCode).mockResolvedValue({
+      status: 'claimed',
+      claim: { provider: 'telegram', providerUserId: '777', providerName: 'Vic Tim' },
+    });
+    const { container } = renderLinkNew();
+    await pasteAndGenerate();
+    await screen.findByText(/Vic Tim/);
+    expect(await axe(container)).toHaveNoViolations();
   });
 
   it('has no axe violations in the provider-pick state', async () => {

@@ -160,6 +160,7 @@ settings). All optional.
 |----------|---------|--------|
 | `BOT_MESSAGE_RETENTION_DAYS` | `30` | Relay history older than this is deleted (every 6 hours). `0` keeps everything. |
 | `BOT_MAX_INBOUND_PER_MINUTE` | `20` | Model turns per chat per minute; the next message gets a "slow down" answer and costs no tokens. |
+| `BOT_MAX_INBOUND_PER_DAY` | `300` | Model turns per person per rolling 24 hours (BYOK cost); counted from stored rows. |
 | `BOT_ADMIN_ROLE` | `admin` | The app role that may connect Telegram. Must be declared in `access.roles`. |
 | `MOSES_CSP_MODE` (frontend) | `report-only` | `enforce` enforces the content policy (`frame-ancestors` is always enforced). |
 | `MOSES_MAX_BODY_BYTES` | `1048576` | One request-body cap for nginx and the backend (set under `globalEnv`). |

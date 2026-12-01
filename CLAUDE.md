@@ -4,7 +4,7 @@
 
 ## What this is
 
-A self-contained marketplace app. Each tenant installs it once; per-user links via a `/link <code>` flow. Auth model: the person creates a `moses-manager-full` API key in Moses and pastes it (the app runs on its own origin with no Moses session and cannot mint one); the bot checks it, stores it encrypted, and acts with it. The bot does not impersonate; the key carries the person's permissions.
+A self-contained marketplace app. Each tenant installs it once; per-user links via a `/link <code>` flow. Auth model: the person creates an `external-minimal` (30 day) API key in Moses and pastes it (the app runs on its own origin with no Moses session and cannot mint one); the bot checks it, stores it encrypted, and acts with it. The bot does not impersonate; the key carries the person's permissions.
 
 Inbound (Telegram → Moses): long-poll (webhook opt-in) → resolve link → `POST /api/v1/ai/chat/stream` with the person's bearer → poll `GET /api/v1/chat/conversations/:id/messages` for the answer (and later answers) → Telegram.
 

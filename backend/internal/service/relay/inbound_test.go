@@ -36,6 +36,8 @@ type inboundFake struct {
 	messages           []insertedRow
 
 	getOrCreateErr error
+	dayCount       int
+	awaiting       []db.ChatRelayLink
 	deactivateErr  error
 }
 
@@ -148,6 +150,18 @@ func (f *inboundFake) ListActiveLinksByMosesUser(_ context.Context, _, _ uuid.UU
 	// Used by Sender during SendToMosesUser. Inbound test path doesn't fan
 	// out, but kept here so the relay.Store interface remains satisfied.
 	return nil, nil
+}
+
+func (f *inboundFake) CountInboundSince(_ context.Context, _, _ uuid.UUID, _ time.Time) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dayCount, nil
+}
+
+func (f *inboundFake) ListLinksAwaitingAnswer(_ context.Context, _ time.Time) ([]db.ChatRelayLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]db.ChatRelayLink(nil), f.awaiting...), nil
 }
 
 func (f *inboundFake) seedLink(link *db.ChatRelayLink) {
@@ -630,7 +644,7 @@ func TestHandleInbound_401_DeactivatesLink_NotifiesUser(t *testing.T) {
 	reason, ok := fx.store.deactivated[link.ID]
 	fx.store.mu.Unlock()
 	assert.True(t, ok)
-	assert.Equal(t, "platform_401", reason)
+	assert.Equal(t, "needs_new_key", reason)
 
 	sent := fx.tg.Snapshot()
 	require.Len(t, sent, 1)

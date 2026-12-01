@@ -175,10 +175,23 @@ func updateToInbound(update Update, rawJSON []byte) (provider.InboundMessage, bo
 		text = msg.Caption
 	}
 
+	userName := ""
+	if msg.From != nil {
+		userName = strings.TrimSpace(msg.From.FirstName)
+		if msg.From.Username != "" {
+			if userName != "" {
+				userName += " "
+			}
+			userName += "(@" + msg.From.Username + ")"
+		}
+	}
+
 	return provider.InboundMessage{
 		Provider:          ProviderName,
 		ProviderUserID:    providerUserID,
 		ProviderChatID:    strconv.FormatInt(msg.Chat.ID, 10),
+		ProviderUserName:  userName,
+		ChatType:          msg.Chat.Type,
 		Text:              text,
 		Attachments:       extractAttachments(msg),
 		ReceivedAt:        time.Now().UTC(),

@@ -22,6 +22,7 @@ import (
 	"moses-chat-bot/backend/internal/handler"
 	"moses-chat-bot/backend/internal/mosesclient"
 	"moses-chat-bot/backend/internal/service/linker"
+	"moses-chat-bot/backend/internal/service/linker/testlink"
 )
 
 // ---------------------------------------------------------------------------
@@ -62,7 +63,7 @@ func TestE2E_NewUserLinks_FirstMessage_RoundTrip(t *testing.T) {
 	// invoke linker.CompleteLink directly to exercise the contract;
 	// this matches what the unit tests in handler/links_test.go do.
 	h.Linker.RegisterKnown("telegram", providerUserID)
-	link, err := h.Linker.CompleteLink(h.Ctx, codeOut.Code, "telegram", providerUserID)
+	link, err := testlink.Complete(h.Ctx, h.Linker, codeOut.Code, "telegram", providerUserID)
 	require.NoError(t, err)
 	require.Equal(t, tenantID, link.TenantID)
 	require.Equal(t, mosesUserID, link.MosesUserID)
@@ -386,16 +387,16 @@ func TestE2E_BruteForceLink_15MinLockout(t *testing.T) {
 	// provider webhook handler is intended to hit; see scenario 1 note).
 	h.Linker.RegisterKnown("telegram", "tg-brute")
 	for i := 0; i < 3; i++ {
-		_, err := h.Linker.CompleteLink(h.Ctx, "deadbe", "telegram", "tg-brute")
+		_, err := testlink.Complete(h.Ctx, h.Linker, "deadbe", "telegram", "tg-brute")
 		require.Error(t, err)
 		require.ErrorIs(t, err, linker.ErrInvalidCode)
 	}
 	// 4th attempt — even with a fresh valid code — must hit lockout.
 	tenantID := uuid.New()
 	mosesUserID := uuid.New()
-	code, _, err := h.Linker.CreateCode(h.Ctx, tenantID, mosesUserID, "mcp-key", nil, 60*time.Second)
+	code, _, err := testlink.Code(h.Ctx, h.Linker, tenantID, mosesUserID, "mcp-key", 60*time.Second)
 	require.NoError(t, err)
-	_, err = h.Linker.CompleteLink(h.Ctx, code, "telegram", "tg-brute")
+	_, err = testlink.Complete(h.Ctx, h.Linker, code, "telegram", "tg-brute")
 	require.ErrorIs(t, err, linker.ErrLockedOut, "lockout must block even a valid code")
 }
 
@@ -409,12 +410,12 @@ func TestE2E_PendingCode_TTL(t *testing.T) {
 	mosesUserID := uuid.New()
 	providerUserID := "tg-ttl"
 
-	code, _, err := h.Linker.CreateCode(h.Ctx, tenantID, mosesUserID, "mcp-key", nil, 50*time.Millisecond)
+	code, _, err := testlink.Code(h.Ctx, h.Linker, tenantID, mosesUserID, "mcp-key", 50*time.Millisecond)
 	require.NoError(t, err)
 	time.Sleep(100 * time.Millisecond)
 
 	h.Linker.RegisterKnown("telegram", providerUserID)
-	_, err = h.Linker.CompleteLink(h.Ctx, code, "telegram", providerUserID)
+	_, err = testlink.Complete(h.Ctx, h.Linker, code, "telegram", providerUserID)
 	require.ErrorIs(t, err, linker.ErrExpired)
 }
 
@@ -435,10 +436,10 @@ func TestE2E_WorkspaceToolName(t *testing.T) {
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&spec))
 
 	wanted := map[string]bool{
-		"pushMessage":         false,
-		"listLinks":           false,
-		"notifyLink":          false,
-		"listRecentMessages":  false,
+		"pushMessage":        false,
+		"listLinks":          false,
+		"notifyLink":         false,
+		"listRecentMessages": false,
 	}
 
 	paths, ok := spec["paths"].(map[string]any)
@@ -497,9 +498,9 @@ func TestE2E_SlashCommands_CoverDispatch(t *testing.T) {
 	link := h.completeLinkE2E(t, tenantID, mosesUserID, providerUserID, "mcp-key-slash")
 
 	cases := []struct {
-		name    string
-		text    string
-		want    string
+		name string
+		text string
+		want string
 	}{
 		{"help", "/help", "Commands"},
 		{"use", "/use prod", "Multi-tenant switching"},

@@ -23,7 +23,15 @@ import BentoCard from '@/components/layout/BentoCard';
 import ProviderPicker from '@/components/links/ProviderPicker';
 import CodeDisplay from '@/components/links/CodeDisplay';
 import CountdownTimer from '@/components/links/CountdownTimer';
-import { createLinkCode, pollLinkCode, getTelegramInfo, getViewer } from '@/lib/bot-api';
+import {
+  createLinkCode,
+  pollLinkCode,
+  getTelegramInfo,
+  getViewer,
+  confirmLinkCode,
+  rejectLinkCode,
+  type LinkClaim,
+} from '@/lib/bot-api';
 import type { ApiError } from '@/lib/api';
 
 const CODE_TTL_SECONDS = 60;
@@ -42,6 +50,7 @@ type Step =
 interface CodeState {
   code: string;
   expiresAt: string;
+  profileChecked: boolean;
 }
 
 function toApiError(err: unknown): ApiError {
@@ -64,6 +73,9 @@ export default function LinkNew(): ReactElement {
   const [error, setError] = useState<string | null>(null);
   // The key the person pasted. Cleared as soon as the backend has answered.
   const [pastedKey, setPastedKey] = useState('');
+  // The chat account that claimed the code, and whether Moses already confirmed it.
+  const [claim, setClaim] = useState<LinkClaim | null>(null);
+  const [mosesConfirmed, setMosesConfirmed] = useState(false);
 
   // The real bot @username (set once the info call resolves configured=true).
   const [botUsername, setBotUsername] = useState<string>('');
@@ -100,10 +112,14 @@ export default function LinkNew(): ReactElement {
   }, [loadInfo]);
 
   const cancelGeneration = useCallback(() => {
+    const code = codeState?.code;
+    if (code) void rejectLinkCode(code).catch(() => undefined);
+    setClaim(null);
+    setMosesConfirmed(false);
     setCodeState(null);
     setError(null);
     setStep('pick');
-  }, []);
+  }, [codeState]);
 
   const generateCode = useCallback(async () => {
     const key = pastedKey.trim();
@@ -117,7 +133,13 @@ export default function LinkNew(): ReactElement {
       const codeResult = await createLinkCode({ apiKey: key, expiresInSeconds: CODE_TTL_SECONDS });
       // The bot has checked the key with Moses and stored it encrypted.
       setPastedKey('');
-      setCodeState({ code: codeResult.code, expiresAt: codeResult.expiresAt });
+      setClaim(null);
+      setMosesConfirmed(false);
+      setCodeState({
+        code: codeResult.code,
+        expiresAt: codeResult.expiresAt,
+        profileChecked: codeResult.profileChecked !== false,
+      });
       setStep('code');
     } catch (err) {
       setPastedKey('');
@@ -140,6 +162,8 @@ export default function LinkNew(): ReactElement {
           setStep('success');
           return;
         }
+        setClaim(res.claim ?? null);
+        setMosesConfirmed(res.status === 'waiting');
       } catch (err) {
         if (cancelled) return;
         const apiErr = toApiError(err);
@@ -166,6 +190,35 @@ export default function LinkNew(): ReactElement {
     const id = window.setTimeout(() => navigate(`/links/${linkId}`), 2000);
     return () => window.clearTimeout(id);
   }, [step, linkId, navigate]);
+
+  const onConfirm = useCallback(async () => {
+    if (!codeState) return;
+    setError(null);
+    try {
+      const res = await confirmLinkCode(codeState.code);
+      if (res.status === 'completed' && res.linkId) {
+        setLinkId(res.linkId);
+        setStep('success');
+        return;
+      }
+      setMosesConfirmed(true);
+    } catch (err) {
+      setError(toApiError(err).message || 'Could not confirm. Try again.');
+    }
+  }, [codeState]);
+
+  const onReject = useCallback(async () => {
+    if (!codeState) return;
+    try {
+      await rejectLinkCode(codeState.code);
+    } catch {
+      /* the code lapses on its own */
+    }
+    setClaim(null);
+    setMosesConfirmed(false);
+    setCodeState(null);
+    setStep('pick');
+  }, [codeState]);
 
   const onExpired = useCallback(() => {
     setStep('expired');
@@ -259,11 +312,17 @@ export default function LinkNew(): ReactElement {
             <ol className="list-decimal space-y-1 pl-5 text-sm text-moses-text-muted">
               <li>
                 In Moses open <span className="font-medium">Settings, API keys</span> and create a
-                key with the profile <span className="font-mono">moses-manager-full</span> and the
-                longest lifetime (90 days).
+                key with the profile <span className="font-mono">external-minimal</span> and a
+                lifetime of <span className="font-medium">30 days</span> (or shorter).
               </li>
               <li>Moses shows the key once. Copy it and paste it below.</li>
             </ol>
+            <p className="rounded-bento border border-moses-status-error/40 bg-moses-status-error/5 p-3 text-sm text-moses-text-muted">
+              Do not use a broader profile. The bot only needs to hold a conversation. A key with the
+              profile <span className="font-mono">moses-manager-full</span> can also be used as a full
+              Moses Manager key by anyone who gets hold of it (the bot stores it, and a chat service
+              drives it), for as long as it lives. The bot refuses keys it can see are broader.
+            </p>
             <label className="flex flex-col gap-1 text-sm font-medium text-moses-text dark:text-moses-text-inverse">
               Your Moses API key
               <input
@@ -276,11 +335,11 @@ export default function LinkNew(): ReactElement {
               />
             </label>
             <p className="text-sm text-moses-text-subtle">
-              The bot checks the key with Moses and stores it encrypted. It acts as you: what you
-              can do in Moses chat you can do from Telegram, except decisions Moses reserves for a
-              person signed in to Moses (approving held actions, switching autopilot). When the key
-              expires Telegram stops working until you link again, and you can revoke the key in
-              Moses at any time.
+              The bot checks the key with Moses (it must be yours) and stores it encrypted. Telegram
+              messages then run in your own Moses Manager chat, as you, except decisions Moses
+              reserves for a person signed in to Moses (approving held actions, switching autopilot).
+              When the key expires (7, 30 or 90 days) Telegram stops working until you link again,
+              and you can revoke the key in Moses at any time.
             </p>
             {error && (
               <p role="alert" className="text-sm text-moses-status-error">
@@ -325,18 +384,60 @@ export default function LinkNew(): ReactElement {
           subtitle="Step 3 of 3 — claim within 60 seconds"
         >
           <div className="flex flex-col items-center gap-6 py-4">
+            {!codeState.profileChecked && (
+              <p role="status" className="max-w-md rounded-bento border border-moses-status-pending/50 p-3 text-sm text-moses-text-muted">
+                The bot could not check how much this key can do. Make sure it is an external-minimal
+                key; the bot cannot tell if it is broader.
+              </p>
+            )}
             <CodeDisplay code={codeState.code} />
             <CountdownTimer expiresAt={codeState.expiresAt} onExpired={onExpired} />
+            {claim && (
+              <div role="group" aria-label="Chat account waiting for your confirmation" className="max-w-md rounded-bento border border-moses-accent/50 p-4 text-sm text-moses-text dark:text-moses-text-inverse">
+                <p className="font-medium">
+                  This Telegram account used your code: <span className="font-mono">{claim.providerName || 'unnamed'}</span>{' '}
+                  <span className="text-moses-text-subtle">(id {claim.providerUserId})</span>
+                </p>
+                <p className="mt-1 text-moses-text-muted">
+                  Only confirm if this is your own Telegram account. Linking lets that account talk to
+                  your Moses Manager as you.
+                </p>
+                {mosesConfirmed ? (
+                  <p className="mt-3" aria-live="polite">
+                    Confirmed here. Waiting for you to reply YES in Telegram to finish.
+                  </p>
+                ) : (
+                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                    <button
+                      type="button"
+                      onClick={() => void onConfirm()}
+                      className="min-h-[44px] rounded-bento bg-moses-accent px-4 text-sm font-semibold text-white hover:bg-moses-accent-hover focus:outline-none focus:ring-2 focus:ring-moses-accent/40"
+                    >
+                      Yes, this is my account
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onReject()}
+                      className="min-h-[44px] rounded-bento border border-moses-border bg-moses-surface-raised px-4 text-sm font-medium text-moses-text hover:bg-moses-surface-sunken focus:outline-none focus:ring-2 focus:ring-moses-accent/40 dark:border-moses-border-dark dark:bg-moses-surface-dark-raised dark:text-moses-text-inverse"
+                    >
+                      No, not mine
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="max-w-md rounded-bento border border-moses-border bg-moses-surface p-4 text-sm text-moses-text dark:border-moses-border-dark dark:bg-moses-surface-dark">
               <p className="font-medium">How to claim it</p>
               <ol className="mt-2 list-decimal space-y-1 pl-5 text-moses-text-muted">
-                <li>Open Telegram on any device.</li>
+                <li>Open Telegram on your own phone.</li>
                 <li>
                   Find <span className="font-mono">{botHandle}</span>.
                 </li>
                 <li>
-                  Send <span className="font-mono">/link {codeState.code}</span>.
+                  Send <span className="font-mono">/start</span>, then{' '}
+                  <span className="font-mono">/link {codeState.code}</span>.
                 </li>
+                <li>The bot names your Moses account; reply YES, then confirm here.</li>
               </ol>
             </div>
             {error && (

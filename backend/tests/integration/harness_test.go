@@ -51,6 +51,7 @@ import (
 	"moses-chat-bot/backend/internal/service/autopilot"
 	"moses-chat-bot/backend/internal/service/crypto"
 	"moses-chat-bot/backend/internal/service/linker"
+	"moses-chat-bot/backend/internal/service/linker/testlink"
 	"moses-chat-bot/backend/internal/service/relay"
 )
 
@@ -602,10 +603,10 @@ func (h *Harness) completeLinkE2E(
 	providerUserID, plaintextKey string,
 ) *db.ChatRelayLink {
 	t.Helper()
-	code, _, err := h.Linker.CreateCode(h.Ctx, tenantID, mosesUserID, plaintextKey, nil, 60*time.Second)
+	code, _, err := testlink.Code(h.Ctx, h.Linker, tenantID, mosesUserID, plaintextKey, 60*time.Second)
 	require.NoError(t, err)
 	h.Linker.RegisterKnown("telegram", providerUserID)
-	link, err := h.Linker.CompleteLink(h.Ctx, code, "telegram", providerUserID)
+	link, err := testlink.Complete(h.Ctx, h.Linker, code, "telegram", providerUserID)
 	require.NoError(t, err)
 	return link
 }
