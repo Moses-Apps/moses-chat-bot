@@ -37,7 +37,9 @@ test('happy path: link new Telegram chat', async ({ page }) => {
   const discord = page.getByRole('radio', { name: /discord/i });
   await expect(discord).toBeDisabled();
 
-  // 4. Generate code.
+  // 4. Paste the key created in Moses, then generate the code.
+  await page.getByRole('button', { name: /continue/i }).click();
+  await page.getByLabel(/your moses api key/i).fill('mcp-e2e-fake-key-never-leaks-to-dom');
   await page.getByRole('button', { name: /generate code/i }).click();
 
   // 5. Big code displayed + countdown timer.
@@ -51,7 +53,7 @@ test('happy path: link new Telegram chat', async ({ page }) => {
 
   // 6. Plaintext key must NOT be visible anywhere in the rendered page.
   const dom = await page.content();
-  expect(dom).not.toContain('mcp-e2e-deadbeef-never-leaks-to-dom');
+  expect(dom).not.toContain('mcp-e2e-fake-key-never-leaks-to-dom');
 
   // 7. Wait for polling to flip to completed (mock returns completed on poll
   // #2 — interval is 2s, so within ~6s the success screen lands).

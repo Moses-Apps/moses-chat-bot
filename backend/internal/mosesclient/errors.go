@@ -1,10 +1,11 @@
 // Package mosesclient is the typed Go wrapper for the subset of the
-// moses-backend HTTP + WebSocket surface that moses-chat-bot consumes.
+// moses-backend HTTP surface that moses-chat-bot consumes.
 //
 // All callers should use these typed errors with errors.Is so they can
 // distinguish "user revoked the API key" (ErrUnauthorized → mark the
 // chat_relay_link inactive and prompt the user to re-link) from
-// transient server faults (ErrServerError → retry with backoff).
+// transient server faults (ErrServerError → retry with backoff) and from the
+// platform's explicit restart signal (ErrServerRestarting).
 package mosesclient
 
 import "errors"
@@ -37,16 +38,16 @@ var (
 	// retry with backoff.
 	ErrServerError = errors.New("mosesclient: server error (5xx)")
 
-	// ErrWSDisconnected — the WebSocket subscriber gave up reconnecting
-	// after exceeding its max attempts. Surfaced on the Events channel
-	// before the channel closes.
-	ErrWSDisconnected = errors.New("mosesclient: websocket disconnected (max retries exceeded)")
-
-	// ErrWSAuthFailed — the WebSocket initial handshake was rejected
-	// with HTTP 401/403 by moses-backend. The token is bad; no point
-	// retrying.
-	ErrWSAuthFailed = errors.New("mosesclient: websocket auth failed")
+	// ErrServerRestarting — the platform said, explicitly, that it is
+	// restarting for an update (503 code "server_restarting", usually with
+	// X-Moses-Phase: draining). It also satisfies ErrServerError. IsRetrySafe
+	// tells a refusal (nothing ran) from an interruption (OutcomeUnknown).
+	ErrServerRestarting = errors.New("mosesclient: platform is restarting")
 )
+
+// maxRetryAfterSeconds bounds a Retry-After the platform (or anything in the
+// path) sends, so one header cannot park the relay for hours.
+const maxRetryAfterSeconds = 120
 
 // APIError is the rich error returned by HTTP methods. The sentinel
 // returned by Unwrap is one of the Err* values above so callers can
@@ -56,8 +57,66 @@ type APIError struct {
 	Status     int    // HTTP status code (401, 404, 500, ...)
 	Code       string // upstream error code, e.g. "invalid_app_context"
 	Message    string // upstream human-readable message
-	RetryAfter int    // seconds, parsed from Retry-After header (429 only)
+	RetryAfter int    // seconds, parsed from Retry-After (429 and 503), bounded
 	sentinel   error  // one of the Err* sentinels above
+
+	// restarting is set only from the platform's explicit server_restarting
+	// body. retrySafe / outcomeUnknown mirror its retry_safe / outcome fields.
+	restarting     bool
+	retrySafe      bool
+	outcomeUnknown bool
+}
+
+// Is lets a restart refusal match both ErrServerRestarting and ErrServerError.
+func (e *APIError) Is(target error) bool {
+	return target == ErrServerRestarting && e.restarting
+}
+
+// NewServerRestartingError builds the error the platform's restart answer
+// parses into (used by tests and by callers that synthesise it).
+func NewServerRestartingError(retrySafe bool, retryAfterSeconds int) error {
+	return &APIError{
+		Status:         503,
+		Code:           "server_restarting",
+		sentinel:       ErrServerError,
+		restarting:     true,
+		retrySafe:      retrySafe,
+		outcomeUnknown: !retrySafe,
+		RetryAfter:     clampRetryAfter(retryAfterSeconds),
+	}
+}
+
+func clampRetryAfter(secs int) int {
+	if secs < 0 {
+		return 0
+	}
+	if secs > maxRetryAfterSeconds {
+		return maxRetryAfterSeconds
+	}
+	return secs
+}
+
+// IsRetrySafe reports whether the platform said the call did not start, so
+// repeating it cannot do the thing twice.
+func IsRetrySafe(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.restarting && ae.retrySafe
+}
+
+// OutcomeUnknown reports whether a restart cut the call: it may or may not
+// have happened. A non-idempotent call must not be repeated blindly.
+func OutcomeUnknown(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.restarting && ae.outcomeUnknown
+}
+
+// RetryAfterSeconds returns the bounded Retry-After of an API error, else 0.
+func RetryAfterSeconds(err error) int {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return ae.RetryAfter
+	}
+	return 0
 }
 
 // Error implements the error interface.

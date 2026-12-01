@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"moses-chat-bot/backend/internal/provider"
@@ -54,6 +55,24 @@ func NewAPIClient(botToken string, hc *http.Client) *APIClient {
 	}
 }
 
+// redactedError shows text without the bot token but still unwraps to the
+// original error, so errors.Is on a timeout or cancellation keeps working.
+type redactedError struct {
+	text  string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.text }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// redact removes the bot token from an error that may embed the request URL.
+func (c *APIClient) redact(err error) error {
+	if c.botToken == "" {
+		return err
+	}
+	return &redactedError{text: strings.ReplaceAll(err.Error(), c.botToken, "<redacted>"), cause: err}
+}
+
 // methodURL returns the fully qualified URL for a given Bot API method.
 func (c *APIClient) methodURL(method string) string {
 	return fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.botToken, method)
@@ -93,14 +112,15 @@ func (c *APIClient) callJSON(ctx context.Context, method string, payload any) (j
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.methodURL(method), bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("build %s request: %w", method, err)
+		return nil, fmt.Errorf("build %s request: %w", method, c.redact(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		// Network-level failures (DNS, connection refused, timeout, etc.).
-		return nil, fmt.Errorf("%w: %s: %v", provider.ErrProviderUnavailable, method, err)
+		// The error text carries the request URL, which contains the bot token.
+		return nil, fmt.Errorf("%w: %s: %w", provider.ErrProviderUnavailable, method, c.redact(err))
 	}
 	defer resp.Body.Close()
 

@@ -20,6 +20,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -37,13 +38,35 @@ import (
 // Push wires the workspace-tool endpoints. Construct once at startup with the
 // shared Store and relay Sender from cmd/server/main.go.
 type Push struct {
-	store  *db.Store
-	sender *relay.Sender
+	store  PushStore
+	sender PushSender
+
+	// TenantPin is this pod's own tenant (MOSES_TENANT_ID). When set, a request
+	// naming another tenant is refused. Zero = not pinned.
+	TenantPin uuid.UUID
 }
 
-// NewPush builds the handler. Both dependencies are required; passing nil
-// will surface as 500s rather than panics.
+// PushStore is the narrow read surface the push handlers need. Every method is
+// tenant-scoped; there is deliberately no "list everything" or "any tenant".
+type PushStore interface {
+	ListActiveLinksByMosesUser(ctx context.Context, tenantID, mosesUserID uuid.UUID) ([]db.ChatRelayLink, error)
+	GetLinkByID(ctx context.Context, tenantID, id uuid.UUID) (*db.ChatRelayLink, error)
+	ListRecentByMosesUser(ctx context.Context, tenantID, mosesUserID uuid.UUID, limit int) ([]db.ChatRelayMessage, error)
+}
+
+// PushSender delivers to chat providers.
+type PushSender interface {
+	SendToMosesUser(ctx context.Context, tenantID, mosesUserID uuid.UUID, msg provider.OutboundMessage, filter relay.ProviderFilter) ([]relay.LinkResult, error)
+	SendToLink(ctx context.Context, link *db.ChatRelayLink, msg provider.OutboundMessage, mosesConversationID *uuid.UUID) (uuid.UUID, error)
+}
+
+// NewPush builds the handler.
 func NewPush(store *db.Store, sender *relay.Sender) *Push {
+	return NewPushWith(store, sender)
+}
+
+// NewPushWith builds the handler from the narrow interfaces (tests use fakes).
+func NewPushWith(store PushStore, sender PushSender) *Push {
 	return &Push{store: store, sender: sender}
 }
 
@@ -63,21 +86,52 @@ func (h *Push) Register(mux *http.ServeMux) {
 const maxBodyBytes = 64 * 1024 // 64 KiB ceiling on inbound JSON
 const maxTextLen = 8000
 
-// resolveTenant pulls X-Moses-Tenant-ID from MosesContext and parses it as a
-// UUID. Returns (uuid.Nil, false) and writes a 401 to w on any failure — the
-// handler can return immediately.
-func resolveTenant(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+// resolveCaller returns the tenant and the PERSON whose agent is calling.
+//
+// Every operation in /api/openapi.json becomes an App Tool that any agent of
+// the tenant can call, so the surface is bound to the calling user the
+// platform proxy stamps (X-Moses-User-ID): an agent acting for one user can
+// reach that user's chat links and history only. On any failure it writes the
+// response and returns ok=false.
+func (h *Push) resolveCaller(w http.ResponseWriter, r *http.Request) (tenantID, userID uuid.UUID, ok bool) {
 	mc := middleware.GetMosesContext(r.Context())
 	if mc.TenantID == "" {
 		writeWorkspaceError(w, http.StatusUnauthorized, "missing X-Moses-Tenant-ID", "unauthenticated")
-		return uuid.Nil, false
+		return uuid.Nil, uuid.Nil, false
 	}
 	tenantID, err := uuid.Parse(mc.TenantID)
-	if err != nil {
+	if err != nil || tenantID == uuid.Nil {
 		writeWorkspaceError(w, http.StatusUnauthorized, "invalid X-Moses-Tenant-ID", "unauthenticated")
-		return uuid.Nil, false
+		return uuid.Nil, uuid.Nil, false
 	}
-	return tenantID, true
+	if h.TenantPin != uuid.Nil && tenantID != h.TenantPin {
+		writeWorkspaceError(w, http.StatusForbidden, "request is for another workspace", "tenant_mismatch")
+		return uuid.Nil, uuid.Nil, false
+	}
+	userID, err = uuid.Parse(mc.UserID)
+	if err != nil || userID == uuid.Nil {
+		writeWorkspaceError(w, http.StatusUnauthorized, "no calling user: this tool acts for the person whose chat is calling it", "no_calling_user")
+		return uuid.Nil, uuid.Nil, false
+	}
+	return tenantID, userID, true
+}
+
+// requireSelf resolves an optional moses_user_id argument: absent means the
+// caller; present must be the caller.
+func requireSelf(w http.ResponseWriter, raw string, caller uuid.UUID) bool {
+	if raw == "" {
+		return true
+	}
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		writeWorkspaceError(w, http.StatusBadRequest, "moses_user_id must be a UUID", "bad_request")
+		return false
+	}
+	if id != caller {
+		writeWorkspaceError(w, http.StatusForbidden, "this tool acts only for the person whose chat is calling it", "other_user")
+		return false
+	}
+	return true
 }
 
 // writeWorkspaceError emits the {error, code} shape SPEC §7 mandates. We add
@@ -94,9 +148,9 @@ func writeWorkspaceError(w http.ResponseWriter, status int, msg, code string) {
 // ============================================================================
 
 type pushMessageRequest struct {
-	MosesUserID    string           `json:"moses_user_id"`
-	Text           string           `json:"text"`
-	Markdown       bool             `json:"markdown,omitempty"`
+	MosesUserID    string              `json:"moses_user_id"`
+	Text           string              `json:"text"`
+	Markdown       bool                `json:"markdown,omitempty"`
 	ProviderFilter *providerFilterJSON `json:"provider_filter,omitempty"`
 }
 
@@ -120,7 +174,7 @@ type linkResultResponse struct {
 }
 
 func (h *Push) handlePushMessage(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := resolveTenant(w, r)
+	tenantID, mosesUserID, ok := h.resolveCaller(w, r)
 	if !ok {
 		return
 	}
@@ -130,10 +184,7 @@ func (h *Push) handlePushMessage(w http.ResponseWriter, r *http.Request) {
 		writeWorkspaceError(w, http.StatusBadRequest, "invalid JSON body", "bad_request")
 		return
 	}
-
-	mosesUserID, err := uuid.Parse(req.MosesUserID)
-	if err != nil {
-		writeWorkspaceError(w, http.StatusBadRequest, "moses_user_id must be a UUID", "bad_request")
+	if !requireSelf(w, req.MosesUserID, mosesUserID) {
 		return
 	}
 	text := strings.TrimSpace(req.Text)
@@ -190,12 +241,12 @@ func (h *Push) handlePushMessage(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 
 type workspaceLinkSummary struct {
-	ID             uuid.UUID  `json:"id"`
-	MosesUserID    uuid.UUID  `json:"moses_user_id"`
-	Provider       string     `json:"provider"`
-	ProviderUserID string     `json:"provider_user_id"`
-	LastUsedAt     *string    `json:"last_used_at,omitempty"`
-	CreatedAt      string     `json:"created_at"`
+	ID             uuid.UUID `json:"id"`
+	MosesUserID    uuid.UUID `json:"moses_user_id"`
+	Provider       string    `json:"provider"`
+	ProviderUserID string    `json:"provider_user_id"`
+	LastUsedAt     *string   `json:"last_used_at,omitempty"`
+	CreatedAt      string    `json:"created_at"`
 }
 
 type linksResponse struct {
@@ -203,23 +254,15 @@ type linksResponse struct {
 }
 
 func (h *Push) handleListLinks(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := resolveTenant(w, r)
+	tenantID, caller, ok := h.resolveCaller(w, r)
 	if !ok {
 		return
 	}
-
-	var links []db.ChatRelayLink
-	var err error
-	if raw := r.URL.Query().Get("moses_user_id"); raw != "" {
-		mosesUserID, parseErr := uuid.Parse(raw)
-		if parseErr != nil {
-			writeWorkspaceError(w, http.StatusBadRequest, "moses_user_id must be a UUID", "bad_request")
-			return
-		}
-		links, err = h.store.ListActiveLinksByMosesUser(r.Context(), tenantID, mosesUserID)
-	} else {
-		links, err = h.store.ListAllActiveLinksByTenant(r.Context(), tenantID)
+	if !requireSelf(w, r.URL.Query().Get("moses_user_id"), caller) {
+		return
 	}
+
+	links, err := h.store.ListActiveLinksByMosesUser(r.Context(), tenantID, caller)
 	if err != nil {
 		writeWorkspaceError(w, http.StatusInternalServerError, "failed to list links", "list_failed")
 		return
@@ -259,7 +302,7 @@ type notifyResponse struct {
 }
 
 func (h *Push) handleNotifyLink(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := resolveTenant(w, r)
+	tenantID, caller, ok := h.resolveCaller(w, r)
 	if !ok {
 		return
 	}
@@ -285,14 +328,10 @@ func (h *Push) handleNotifyLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Two-step lookup so we can surface SPEC §7's 404 (no such row) vs 403
-	// (row exists, belongs to another tenant) distinction. The "any tenant"
-	// store method is internal-only — only callable from this handler, which
-	// runs behind the workspace-tool proxy and immediately re-checks the
-	// tenant binding. The 403 path is the audit signal that the platform's
-	// proxy let through a tenant-crossing call: it should never fire in
-	// production but is the contract we expose.
-	link, err := h.store.GetLinkByIDAnyTenant(r.Context(), id)
+	// Tenant-scoped lookup, then an owner check. Another user's link (or
+	// another tenant's) is reported as absent: an agent must not learn which
+	// link ids exist for other people.
+	link, err := h.store.GetLinkByID(r.Context(), tenantID, id)
 	if err != nil {
 		if db.IsNoRows(err) {
 			writeWorkspaceError(w, http.StatusNotFound, "link not found", "not_found")
@@ -301,8 +340,8 @@ func (h *Push) handleNotifyLink(w http.ResponseWriter, r *http.Request) {
 		writeWorkspaceError(w, http.StatusInternalServerError, "failed to load link", "lookup_failed")
 		return
 	}
-	if link.TenantID != tenantID {
-		writeWorkspaceError(w, http.StatusForbidden, "link belongs to a different tenant", "tenant_mismatch")
+	if link.MosesUserID != caller {
+		writeWorkspaceError(w, http.StatusNotFound, "link not found", "not_found")
 		return
 	}
 
@@ -350,19 +389,11 @@ type messagesResponse struct {
 }
 
 func (h *Push) handleListRecentMessages(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := resolveTenant(w, r)
+	tenantID, mosesUserID, ok := h.resolveCaller(w, r)
 	if !ok {
 		return
 	}
-
-	rawUser := r.URL.Query().Get("moses_user_id")
-	if rawUser == "" {
-		writeWorkspaceError(w, http.StatusBadRequest, "moses_user_id is required", "bad_request")
-		return
-	}
-	mosesUserID, err := uuid.Parse(rawUser)
-	if err != nil {
-		writeWorkspaceError(w, http.StatusBadRequest, "moses_user_id must be a UUID", "bad_request")
+	if !requireSelf(w, r.URL.Query().Get("moses_user_id"), mosesUserID) {
 		return
 	}
 

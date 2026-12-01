@@ -45,6 +45,14 @@ type webhookCountingStore struct {
 	hit int32
 }
 
+func (s *webhookCountingStore) CountInboundSince(context.Context, uuid.UUID, uuid.UUID, time.Time) (int, error) {
+	return 0, nil
+}
+
+func (s *webhookCountingStore) ListLinksAwaitingAnswer(context.Context, time.Time) ([]db.ChatRelayLink, error) {
+	return nil, nil
+}
+
 func (s *webhookCountingStore) IsDuplicateInbound(_ context.Context, _ uuid.UUID, _ string) (bool, error) {
 	return false, nil
 }
@@ -134,7 +142,7 @@ func buildTestInbound(t *testing.T, p *fakeProviderWithSig) *relay.Inbound {
 	reg := provider.NewRegistry()
 	require.NoError(t, reg.Register(p))
 	env := newWebhookEnvelope(t)
-	link := linker.New(nil, env, nil)
+	link := linker.New(nil, env)
 	sender := relay.NewSender(webhookSenderAdapter{store}, reg, relay.SenderOpts{})
 	return relay.NewInbound(
 		store, sender, env, link, reg,

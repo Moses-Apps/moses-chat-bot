@@ -130,7 +130,7 @@ func TestApplySchemaIdempotent(t *testing.T) {
 	var count int
 	err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count)
 	require.NoError(t, err)
-	require.Equal(t, 5, count, "expected 5 schema files applied")
+	require.Equal(t, 7, count, "expected 6 schema files applied")
 }
 
 func TestPendingLinkRoundTrip(t *testing.T) {
@@ -145,7 +145,7 @@ func TestPendingLinkRoundTrip(t *testing.T) {
 	hint := uuid.New()
 	expires := time.Now().Add(60 * time.Second)
 
-	require.NoError(t, store.CreatePendingLink(ctx, tenantA, userID, "123456", []byte("cipher"), "v1", &hint, expires))
+	require.NoError(t, store.CreatePendingLink(ctx, NewPendingLink{TenantID: tenantA, MosesUserID: userID, Code: "123456", EncryptedAPIKey: []byte("cipher"), EncryptionKeyID: "v1", APIKeyIDHint: &hint, ExpiresAt: expires, KeyOwnerID: userID}))
 
 	got, err := store.GetPendingLinkByCode(ctx, tenantA, "123456")
 	require.NoError(t, err)
@@ -174,8 +174,8 @@ func TestPendingLinkCleanup(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
 	future := time.Now().Add(time.Hour)
 
-	require.NoError(t, store.CreatePendingLink(ctx, tenant, uuid.New(), "111111", []byte("c"), "v1", nil, past))
-	require.NoError(t, store.CreatePendingLink(ctx, tenant, uuid.New(), "222222", []byte("c"), "v1", nil, future))
+	require.NoError(t, store.CreatePendingLink(ctx, NewPendingLink{TenantID: tenant, MosesUserID: uuid.New(), Code: "111111", EncryptedAPIKey: []byte("c"), EncryptionKeyID: "v1", ExpiresAt: past}))
+	require.NoError(t, store.CreatePendingLink(ctx, NewPendingLink{TenantID: tenant, MosesUserID: uuid.New(), Code: "222222", EncryptedAPIKey: []byte("c"), EncryptionKeyID: "v1", ExpiresAt: future}))
 
 	deleted, err := store.CleanupExpiredPendingLinks(ctx, time.Now())
 	require.NoError(t, err)
@@ -327,7 +327,7 @@ func TestTenantContextEnforced(t *testing.T) {
 	ctx := context.Background()
 	store := NewStore(pool)
 
-	err := store.CreatePendingLink(ctx, uuid.Nil, uuid.New(), "999999", []byte("c"), "v1", nil, time.Now().Add(time.Minute))
+	err := store.CreatePendingLink(ctx, NewPendingLink{TenantID: uuid.Nil, MosesUserID: uuid.New(), Code: "999999", EncryptedAPIKey: []byte("c"), EncryptionKeyID: "v1", ExpiresAt: time.Now().Add(time.Minute)})
 	require.ErrorIs(t, err, ErrMissingTenantContext)
 
 	_, err = store.GetPendingLinkByCode(ctx, uuid.Nil, "x")
@@ -365,5 +365,134 @@ func TestApplySchemaTwice(t *testing.T) {
 
 	var count int
 	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count))
-	require.Equal(t, 5, count)
+	require.Equal(t, 7, count)
+}
+
+// The following three tests need a real Postgres (TEST_DATABASE_URL or Docker)
+// and are skipped without one.
+
+func TestMessageUniquenessIsPerLink(t *testing.T) {
+	pool := setupTestDB(t)
+	resetDB(t, pool)
+	ctx := context.Background()
+	require.NoError(t, ApplySchema(ctx, pool))
+	store := NewStore(pool)
+	tenant := uuid.New()
+	a, err := store.CreateLink(ctx, tenant, uuid.New(), "telegram", "tg-a", []byte("c"), "v1", nil)
+	require.NoError(t, err)
+	b, err := store.CreateLink(ctx, tenant, uuid.New(), "telegram", "tg-b", []byte("c"), "v1", nil)
+	require.NoError(t, err)
+	pm := "42" // Telegram ids repeat across chats
+	_, err = store.InsertMessage(ctx, a.ID, "in", &pm, nil, "from a", nil, nil)
+	require.NoError(t, err)
+	_, err = store.InsertMessage(ctx, b.ID, "in", &pm, nil, "from b", nil, nil)
+	require.NoError(t, err, "another person's message with the same provider id must be stored")
+	_, err = store.InsertMessage(ctx, a.ID, "in", &pm, nil, "dup", nil, nil)
+	require.Error(t, err, "the same link and id is still a duplicate")
+}
+
+func TestDeactivateLinkWipesTheStoredKey(t *testing.T) {
+	pool := setupTestDB(t)
+	resetDB(t, pool)
+	ctx := context.Background()
+	require.NoError(t, ApplySchema(ctx, pool))
+	store := NewStore(pool)
+	tenant := uuid.New()
+	l, err := store.CreateLink(ctx, tenant, uuid.New(), "telegram", "tg-w", []byte("ciphertext"), "v1", nil)
+	require.NoError(t, err)
+	require.NoError(t, store.DeactivateLink(ctx, tenant, l.ID, "user_unlink"))
+	got, err := store.GetLinkByID(ctx, tenant, l.ID)
+	require.NoError(t, err)
+	require.False(t, got.IsActive)
+	require.Empty(t, got.EncryptedAPIKey, "an inactive link must not keep the encrypted platform key")
+}
+
+func TestDeleteMessagesOlderThan(t *testing.T) {
+	pool := setupTestDB(t)
+	resetDB(t, pool)
+	ctx := context.Background()
+	require.NoError(t, ApplySchema(ctx, pool))
+	store := NewStore(pool)
+	tenant := uuid.New()
+	l, err := store.CreateLink(ctx, tenant, uuid.New(), "telegram", "tg-r", []byte("c"), "v1", nil)
+	require.NoError(t, err)
+	_, err = store.InsertMessage(ctx, l.ID, "in", nil, nil, "old", nil, nil)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE chat_relay_messages SET occurred_at = NOW() - interval '40 days'`)
+	require.NoError(t, err)
+	_, err = store.InsertMessage(ctx, l.ID, "in", nil, nil, "new", nil, nil)
+	require.NoError(t, err)
+
+	n, err := store.DeleteMessagesOlderThan(ctx, time.Now().AddDate(0, 0, -30))
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+	left, err := store.ListRecentByLink(ctx, l.ID, 10)
+	require.NoError(t, err)
+	require.Len(t, left, 1)
+	require.Equal(t, "new", left[0].Text)
+}
+
+// TestPendingLinkTwoSidedPromotion runs the real SQL of the two-sided link flow.
+// Needs Postgres (skipped without one).
+func TestPendingLinkTwoSidedPromotion(t *testing.T) {
+	pool := setupTestDB(t)
+	resetDB(t, pool)
+	ctx := context.Background()
+	require.NoError(t, ApplySchema(ctx, pool))
+	store := NewStore(pool)
+	tenant, owner, stranger := uuid.New(), uuid.New(), uuid.New()
+	now := time.Now()
+	require.NoError(t, store.CreatePendingLink(ctx, NewPendingLink{
+		TenantID: tenant, MosesUserID: owner, Code: "abc123", EncryptedAPIKey: []byte("c"), EncryptionKeyID: "v1",
+		ExpiresAt: now.Add(time.Minute), KeyOwnerID: owner, MosesUserName: "Ada", WorkspaceName: "Acme",
+	}))
+
+	// Not claimed: nobody can confirm, nothing promotes.
+	ok, err := store.MarkPendingMosesConfirmed(ctx, tenant, owner, "abc123", now)
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, err = store.PromotePendingLink(ctx, "abc123")
+	require.ErrorIs(t, err, ErrNotConfirmed)
+
+	// One claimant only.
+	ok, err = store.ClaimPendingLink(ctx, "abc123", "telegram", "tg-1", "One", now.Add(5*time.Minute))
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = store.ClaimPendingLink(ctx, "abc123", "telegram", "tg-2", "Two", now.Add(5*time.Minute))
+	require.NoError(t, err)
+	require.False(t, ok, "a second claimant must not take a claimed code")
+
+	// Only the code's own Moses user can confirm; another user cannot.
+	ok, err = store.MarkPendingMosesConfirmed(ctx, tenant, stranger, "abc123", now)
+	require.NoError(t, err)
+	require.False(t, ok)
+	ok, err = store.MarkPendingMosesConfirmed(ctx, tenant, owner, "abc123", now)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// One side alone does not promote; both do, once.
+	_, err = store.PromotePendingLink(ctx, "abc123")
+	require.ErrorIs(t, err, ErrNotConfirmed)
+	ok, err = store.MarkPendingProviderConfirmed(ctx, "abc123", now)
+	require.NoError(t, err)
+	require.True(t, ok)
+	link, err := store.PromotePendingLink(ctx, "abc123")
+	require.NoError(t, err)
+	require.Equal(t, owner, link.MosesUserID)
+	require.NotNil(t, link.KeyOwnerID)
+	require.Equal(t, owner, *link.KeyOwnerID)
+	require.Equal(t, "tg-1", link.ProviderUserID)
+	_, err = store.PromotePendingLink(ctx, "abc123")
+	require.Error(t, err, "single use: the code is gone")
+
+	// Expired confirmations are refused.
+	require.NoError(t, store.CreatePendingLink(ctx, NewPendingLink{
+		TenantID: tenant, MosesUserID: owner, Code: "def456", EncryptedAPIKey: []byte("c"), EncryptionKeyID: "v1",
+		ExpiresAt: now.Add(time.Minute), KeyOwnerID: owner,
+	}))
+	_, err = store.ClaimPendingLink(ctx, "def456", "telegram", "tg-3", "Three", now.Add(-time.Second))
+	require.NoError(t, err)
+	ok, err = store.MarkPendingProviderConfirmed(ctx, "def456", now)
+	require.NoError(t, err)
+	require.False(t, ok)
 }

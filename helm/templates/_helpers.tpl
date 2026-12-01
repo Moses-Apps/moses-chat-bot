@@ -92,3 +92,36 @@ flows uniformly into frontend + backend.
     name: {{ $name | quote }}
 {{- end }}
 {{- end }}
+
+{{/*
+Extra env for one container: the platform's globalEnv (multi-image deploys) and
+the per-component env map, each name rendered ONCE, skipping every name the
+chart derives itself (.reserved). The component map wins over globalEnv.
+Usage: include "moses-chat-bot.extraEnv" (dict "ctx" $ "component" .Values.env.backend "reserved" (list ...))
+*/}}
+{{- define "moses-chat-bot.extraEnv" -}}
+{{- $seen := dict }}
+{{- range $k, $v := (.component | default dict) }}
+{{- if and (not (has $k $.reserved)) (not (hasKey $seen $k)) }}
+{{- $_ := set $seen $k true }}
+- name: {{ $k }}
+  value: {{ $v | quote }}
+{{- end }}
+{{- end }}
+{{- range $k, $v := (.ctx.Values.globalEnv | default dict) }}
+{{- if and (not (has $k $.reserved)) (not (hasKey $seen $k)) }}
+{{- $_ := set $seen $k true }}
+- name: {{ $k }}
+  value: {{ $v | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+A value the platform writes under globalEnv.<name> wins; the moses.* value is
+the fallback for plain `helm install`.
+*/}}
+{{- define "moses-chat-bot.globalOr" -}}
+{{- $g := (.ctx.Values.globalEnv | default dict) }}
+{{- default .fallback (index $g .name) }}
+{{- end }}

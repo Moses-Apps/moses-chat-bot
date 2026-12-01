@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,26 +42,154 @@ func IsNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 // pending_links
 // ============================================================================
 
-func (s *Store) CreatePendingLink(
-	ctx context.Context,
-	tenantID uuid.UUID,
-	mosesUserID uuid.UUID,
-	code string,
-	encryptedAPIKey []byte,
-	encryptionKeyID string,
-	apiKeyIDHint *uuid.UUID,
-	expiresAt time.Time,
-) error {
-	if err := requireTenant(tenantID); err != nil {
+const pendingCols = `code, moses_user_id, tenant_id, encrypted_api_key, encryption_key_id, api_key_id_hint, expires_at, created_at,
+		       key_owner_id, moses_user_name, workspace_name, claimed_provider, claimed_provider_user_id,
+		       claimed_provider_name, claimed_at, provider_confirmed_at, moses_confirmed_at`
+
+const linkCols = `id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
+		          api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason, key_owner_id`
+
+// NewPendingLink is a code created in Moses for a person whose key the bot
+// verified is theirs (KeyOwnerID == MosesUserID).
+type NewPendingLink struct {
+	TenantID        uuid.UUID
+	MosesUserID     uuid.UUID
+	Code            string
+	EncryptedAPIKey []byte
+	EncryptionKeyID string
+	APIKeyIDHint    *uuid.UUID
+	ExpiresAt       time.Time
+	KeyOwnerID      uuid.UUID
+	MosesUserName   string
+	WorkspaceName   string
+}
+
+// ErrNotConfirmed: PromotePendingLink was called before both sides confirmed.
+var ErrNotConfirmed = errors.New("db: link not confirmed by both sides")
+
+func (s *Store) CreatePendingLink(ctx context.Context, p NewPendingLink) error {
+	if err := requireTenant(p.TenantID); err != nil {
 		return err
 	}
 	const q = `
 		INSERT INTO pending_links
-			(code, moses_user_id, tenant_id, encrypted_api_key, encryption_key_id, api_key_id_hint, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+			(code, moses_user_id, tenant_id, encrypted_api_key, encryption_key_id, api_key_id_hint, expires_at,
+			 key_owner_id, moses_user_name, workspace_name)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 	`
-	_, err := s.pool.Exec(ctx, q, code, mosesUserID, tenantID, encryptedAPIKey, encryptionKeyID, apiKeyIDHint, expiresAt)
+	_, err := s.pool.Exec(ctx, q, p.Code, p.MosesUserID, p.TenantID, p.EncryptedAPIKey, p.EncryptionKeyID,
+		p.APIKeyIDHint, p.ExpiresAt, p.KeyOwnerID, p.MosesUserName, p.WorkspaceName)
 	return err
+}
+
+// GetPendingLinkByClaimant returns the newest unexpired claim made by a
+// provider account.
+func (s *Store) GetPendingLinkByClaimant(ctx context.Context, provider, providerUserID string) (*PendingLink, error) {
+	const q = `
+		SELECT ` + pendingCols + `
+		FROM pending_links
+		WHERE claimed_provider = $1 AND claimed_provider_user_id = $2
+		ORDER BY claimed_at DESC
+		LIMIT 1
+	`
+	rows, err := s.pool.Query(ctx, q, provider, providerUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	pl, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[PendingLink])
+	if err != nil {
+		return nil, err
+	}
+	return &pl, nil
+}
+
+// ClaimPendingLink records which provider account is claiming the code and moves
+// the expiry to the confirmation deadline. It succeeds only for an unclaimed code
+// or the same claimant again; a second claimant gets false.
+func (s *Store) ClaimPendingLink(ctx context.Context, code, provider, providerUserID, providerName string, confirmUntil time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE pending_links
+		SET claimed_provider = $2, claimed_provider_user_id = $3, claimed_provider_name = $4,
+		    claimed_at = NOW(), expires_at = $5
+		WHERE code = $1
+		  AND (claimed_provider_user_id IS NULL
+		       OR (claimed_provider = $2 AND claimed_provider_user_id = $3))
+	`, code, provider, providerUserID, providerName, confirmUntil)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// MarkPendingProviderConfirmed records the provider account's own "yes", only
+// for a claimed, unexpired code.
+func (s *Store) MarkPendingProviderConfirmed(ctx context.Context, code string, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE pending_links SET provider_confirmed_at = $2
+		WHERE code = $1 AND claimed_provider_user_id IS NOT NULL AND expires_at >= $2
+	`, code, now)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// MarkPendingMosesConfirmed records the code owner's confirmation in Moses, only
+// for the owner, a claimed code and before the deadline.
+func (s *Store) MarkPendingMosesConfirmed(ctx context.Context, tenantID, mosesUserID uuid.UUID, code string, now time.Time) (bool, error) {
+	if err := requireTenant(tenantID); err != nil {
+		return false, err
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE pending_links SET moses_confirmed_at = $4
+		WHERE code = $3 AND tenant_id = $1 AND moses_user_id = $2
+		  AND claimed_provider_user_id IS NOT NULL AND expires_at >= $4
+	`, tenantID, mosesUserID, code, now)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// PromotePendingLink turns a code confirmed by BOTH sides into an active link and
+// deletes the code (single use), atomically.
+func (s *Store) PromotePendingLink(ctx context.Context, code string) (*ChatRelayLink, error) {
+	var link *ChatRelayLink
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		const insertSQL = `
+			INSERT INTO chat_relay_links
+				(moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
+				 api_key_id_hint, key_owner_id)
+			SELECT moses_user_id, tenant_id, claimed_provider, claimed_provider_user_id, encrypted_api_key,
+			       encryption_key_id, api_key_id_hint, key_owner_id
+			FROM pending_links
+			WHERE code = $1 AND provider_confirmed_at IS NOT NULL AND moses_confirmed_at IS NOT NULL
+			RETURNING ` + linkCols + `
+		`
+		rows, err := tx.Query(ctx, insertSQL, code)
+		if err != nil {
+			return fmt.Errorf("insert link: %w", err)
+		}
+		defer rows.Close()
+		l, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[ChatRelayLink])
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotConfirmed
+			}
+			return fmt.Errorf("collect link: %w", err)
+		}
+		rows.Close()
+		if _, err := tx.Exec(ctx, `DELETE FROM pending_links WHERE code = $1`, code); err != nil {
+			return fmt.Errorf("delete pending: %w", err)
+		}
+		link = &l
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return link, nil
 }
 
 func (s *Store) GetPendingLinkByCode(ctx context.Context, tenantID uuid.UUID, code string) (*PendingLink, error) {
@@ -68,7 +197,7 @@ func (s *Store) GetPendingLinkByCode(ctx context.Context, tenantID uuid.UUID, co
 		return nil, err
 	}
 	const q = `
-		SELECT code, moses_user_id, tenant_id, encrypted_api_key, encryption_key_id, api_key_id_hint, expires_at, created_at
+		SELECT ` + pendingCols + `
 		FROM pending_links
 		WHERE tenant_id = $1 AND code = $2
 	`
@@ -91,7 +220,7 @@ func (s *Store) GetPendingLinkByCode(ctx context.Context, tenantID uuid.UUID, co
 // untrusted callers.
 func (s *Store) GetPendingLinkByCodeAnyTenant(ctx context.Context, code string) (*PendingLink, error) {
 	const q = `
-		SELECT code, moses_user_id, tenant_id, encrypted_api_key, encryption_key_id, api_key_id_hint, expires_at, created_at
+		SELECT ` + pendingCols + `
 		FROM pending_links
 		WHERE code = $1
 	`
@@ -145,7 +274,7 @@ func (s *Store) CreateLink(
 			(moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id, api_key_id_hint)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		          api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
+		          api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason, key_owner_id
 	`
 	rows, err := s.pool.Query(ctx, q, mosesUserID, tenantID, provider, providerUserID, encryptedAPIKey, encryptionKeyID, apiKeyIDHint)
 	if err != nil {
@@ -165,7 +294,7 @@ func (s *Store) CreateLink(
 func (s *Store) GetActiveLinkByProviderUser(ctx context.Context, provider, providerUserID string) (*ChatRelayLink, error) {
 	const q = `
 		SELECT id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
+		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason, key_owner_id
 		FROM chat_relay_links
 		WHERE provider = $1 AND provider_user_id = $2 AND is_active = true
 	`
@@ -192,7 +321,7 @@ func (s *Store) GetActiveLinkByMosesUser(
 	}
 	const q = `
 		SELECT id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
+		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason, key_owner_id
 		FROM chat_relay_links
 		WHERE tenant_id = $1 AND moses_user_id = $2 AND provider = $3 AND is_active = true
 	`
@@ -218,7 +347,7 @@ func (s *Store) ListActiveLinksByMosesUser(
 	}
 	const q = `
 		SELECT id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
+		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason, key_owner_id
 		FROM chat_relay_links
 		WHERE tenant_id = $1 AND moses_user_id = $2 AND is_active = true
 		ORDER BY created_at DESC
@@ -231,60 +360,6 @@ func (s *Store) ListActiveLinksByMosesUser(
 	return pgx.CollectRows(rows, pgx.RowToStructByName[ChatRelayLink])
 }
 
-// ListAllActiveLinksByTenant returns every active link in the tenant. Used by
-// the workspace-tool GET /workspace/links endpoint when MM asks "who has any
-// provider linked?" without specifying a user.
-func (s *Store) ListAllActiveLinksByTenant(
-	ctx context.Context,
-	tenantID uuid.UUID,
-) ([]ChatRelayLink, error) {
-	if err := requireTenant(tenantID); err != nil {
-		return nil, err
-	}
-	const q = `
-		SELECT id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
-		FROM chat_relay_links
-		WHERE tenant_id = $1 AND is_active = true
-		ORDER BY created_at DESC
-	`
-	rows, err := s.pool.Query(ctx, q, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return pgx.CollectRows(rows, pgx.RowToStructByName[ChatRelayLink])
-}
-
-// GetLinkByIDAnyTenant resolves a link by id without tenant scoping. The
-// caller MUST verify the returned TenantID matches the calling context — this
-// method exists because the workspace-tool /workspace/links/:id/notify path
-// needs to distinguish "no such link" (404) from "wrong tenant" (403). For
-// any caller that doesn't need that distinction, prefer a tenant-scoped query.
-//
-// Internal use only; never expose this through an unauthenticated path.
-func (s *Store) GetLinkByIDAnyTenant(
-	ctx context.Context,
-	id uuid.UUID,
-) (*ChatRelayLink, error) {
-	const q = `
-		SELECT id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
-		FROM chat_relay_links
-		WHERE id = $1
-	`
-	rows, err := s.pool.Query(ctx, q, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	link, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[ChatRelayLink])
-	if err != nil {
-		return nil, err
-	}
-	return &link, nil
-}
-
 // GetLinkByID fetches a single link by id, scoped to tenantID. Returns
 // pgx.ErrNoRows when no row matches (callers collapse to 404 so the bot
 // never reveals cross-tenant existence). Both active and inactive rows
@@ -295,7 +370,7 @@ func (s *Store) GetLinkByID(ctx context.Context, tenantID uuid.UUID, id uuid.UUI
 	}
 	const q = `
 		SELECT id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
+		       api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason, key_owner_id
 		FROM chat_relay_links
 		WHERE tenant_id = $1 AND id = $2
 	`
@@ -317,7 +392,8 @@ func (s *Store) DeactivateLink(ctx context.Context, tenantID uuid.UUID, id uuid.
 	}
 	const q = `
 		UPDATE chat_relay_links
-		SET is_active = false, deactivated_at = NOW(), deactivation_reason = $3
+		SET is_active = false, deactivated_at = NOW(), deactivation_reason = $3,
+		    encrypted_api_key = '\x'::bytea
 		WHERE tenant_id = $1 AND id = $2 AND is_active = true
 	`
 	_, err := s.pool.Exec(ctx, q, tenantID, id, reason)
@@ -645,4 +721,55 @@ func (s *Store) DeleteBotConfig(ctx context.Context, tenantID uuid.UUID) error {
 	}
 	_, err := s.pool.Exec(ctx, `DELETE FROM telegram_bot_config WHERE tenant_id = $1`, tenantID)
 	return err
+}
+
+// DeleteMessagesOlderThan removes relay history (message text and metadata)
+// older than cutoff across all links. It is the retention sweep's one write.
+func (s *Store) DeleteMessagesOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM chat_relay_messages WHERE occurred_at < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// CountInboundSince counts the messages a Moses user sent through the bot since
+// a time (the daily cap counts rows, so it survives restarts).
+func (s *Store) CountInboundSince(ctx context.Context, tenantID, mosesUserID uuid.UUID, since time.Time) (int, error) {
+	if err := requireTenant(tenantID); err != nil {
+		return 0, err
+	}
+	var n int
+	err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM chat_relay_messages m
+		JOIN chat_relay_links l ON l.id = m.link_id
+		WHERE l.tenant_id = $1 AND l.moses_user_id = $2 AND m.direction = 'in' AND m.occurred_at >= $3
+	`, tenantID, mosesUserID, since).Scan(&n)
+	return n, err
+}
+
+// ListLinksAwaitingAnswer returns active links whose newest relay row is an
+// inbound message newer than since: the person wrote and no answer was recorded
+// (the bot restarted while it waited, or the answer never came).
+func (s *Store) ListLinksAwaitingAnswer(ctx context.Context, since time.Time) ([]ChatRelayLink, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT l.id, l.moses_user_id, l.tenant_id, l.provider, l.provider_user_id, l.encrypted_api_key,
+		       l.encryption_key_id, l.api_key_id_hint, l.is_active, l.last_used_at, l.created_at,
+		       l.deactivated_at, l.deactivation_reason, l.key_owner_id
+		FROM chat_relay_links l
+		JOIN LATERAL (
+			SELECT m.direction, m.occurred_at
+			FROM chat_relay_messages m
+			WHERE m.link_id = l.id
+			ORDER BY m.occurred_at DESC
+			LIMIT 1
+		) last ON true
+		WHERE l.is_active = true AND last.direction = 'in' AND last.occurred_at >= $1
+	`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return pgx.CollectRows(rows, pgx.RowToStructByName[ChatRelayLink])
 }

@@ -42,9 +42,15 @@ type Provider interface {
 // InboundMessage is the provider-neutral shape passed to the relay layer.
 // RawJSON is retained for audit logs; the relay never parses it.
 type InboundMessage struct {
-	Provider          string
-	ProviderUserID    string
-	ProviderChatID    string
+	Provider       string
+	ProviderUserID string
+	ProviderChatID string
+	// ProviderUserName is the sender's display name as the provider shows it
+	// (shown to the Moses user who must recognise a claiming account).
+	ProviderUserName string
+	// ChatType is "private" for a 1:1 chat; anything else (group, supergroup,
+	// channel) is refused by the relay. Empty means the adapter did not say.
+	ChatType          string
 	Text              string
 	Attachments       []Attachment
 	ReceivedAt        time.Time

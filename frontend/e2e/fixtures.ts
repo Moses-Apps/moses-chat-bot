@@ -1,8 +1,9 @@
 // E2E network-level mocks for the moses-chat-bot frontend.
 //
 // Playwright can't talk to a real bot backend without orchestrating it, so we
-// intercept every `/api/v1/*` call (both the bot's own backend AND the
-// platform's `/api/v1/api-keys` mint) with deterministic responses.
+// intercept every `/api/v1/*` call of the bot's own backend with deterministic
+// responses. The app never calls the Moses API from the browser (it runs on the
+// apps origin without a Moses session), so there is nothing else to mock.
 //
 // `setupMockBotAPI(page, opts)` is the high-level entry — call it before
 // `page.goto()`. Per-test overrides can be layered via `page.route()` after.
@@ -76,28 +77,13 @@ export async function setupMockBotAPI(page: Page, opts: MockOpts = {}): Promise<
   // happened so we can flip pending → completed deterministically.
   let pollCalls = 0;
 
-  // ─── Platform: /api/v1/api-keys (mint) and /api/v1/api-keys/:id (revoke) ──
-  // Single regex route so glob ambiguity around `*` doesn't bite us.
-  // The regex tolerates an optional `?query` tail so query strings don't break
-  // matching.
-  await page.route(/\/api\/v1\/api-keys(\/[^/?]+)?(\?.*)?$/, (route: Route) => {
-    const method = route.request().method();
-    const url = new URL(route.request().url());
-    const hasId = url.pathname.split('/').filter(Boolean).length === 4; // api/v1/api-keys/<id>
-    if (!hasId && method === 'POST') {
-      return route.fulfill({
-        status: 201,
-        ...jsonBody({
-          keyId: 'kid-e2e-001',
-          key: 'mcp-e2e-deadbeef-never-leaks-to-dom',
-        }),
-      });
-    }
-    if (hasId && method === 'DELETE') {
-      return route.fulfill({ status: 204, body: '' });
-    }
-    return route.fulfill({ status: 405, ...jsonBody({ error: 'method_not_allowed' }) });
-  });
+  // ─── Bot: who is looking (identity comes from the gateway, not a cookie) ──
+  await page.route(/\/api\/v1\/session(\?.*)?$/, (route: Route) =>
+    route.fulfill({
+      status: 200,
+      ...jsonBody({ userId: '11111111-1111-4111-8111-111111111111', tenantId: '22222222-2222-4222-8222-222222222222', isAdmin: true }),
+    }),
+  );
 
   // ─── Bot: link codes + links + messages ─────────────────────────────────
   // Single regex route covers every bot endpoint the frontend exercises.

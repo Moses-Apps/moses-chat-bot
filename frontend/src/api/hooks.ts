@@ -11,8 +11,7 @@
 // dedup, loading/error, and invalidation on top of that transport.
 //
 // 🚨 Intentionally NOT here: the LinkNew 6-digit-code claim loop. That is a
-// real-time imperative pipeline (mint key → poll until claimed/expired →
-// revoke), kept fully imperative in pages/LinkNew.tsx. Do not migrate it.
+// real-time imperative pipeline (paste key → poll until claimed/expired), kept fully imperative in pages/LinkNew.tsx. Do not migrate it.
 
 import {
   useQuery,
@@ -28,12 +27,12 @@ import {
   searchMessages,
   deleteLink,
   getTelegramInfo,
+  getViewer,
   connectTelegram,
   disconnectTelegram,
   type Link,
   type SearchMessagesResponse,
 } from '@/lib/bot-api';
-import { getViewer } from '@/lib/platform';
 
 // ---- Reads -----------------------------------------------------------------
 
@@ -103,7 +102,8 @@ export function useSearchMessages(filters: MessagesFilters) {
 // ---- Writes (mutation + invalidation) --------------------------------------
 
 /**
- * Soft-unlink a relay link, then revoke its backing key server-side. Keeps the
+ * Soft-unlink a relay link; the bot wipes the stored key (the person revokes it
+ * in Moses). Keeps the
  * previous optimistic UX (the row vanishes immediately, rolls back on error)
  * and reconciles with server truth via invalidation on settle.
  */

@@ -7,6 +7,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"moses-chat-bot/backend/internal/handler"
 	"moses-chat-bot/backend/internal/mosesclient"
 	"moses-chat-bot/backend/internal/service/linker"
+	"moses-chat-bot/backend/internal/service/linker/testlink"
 )
 
 // ---------------------------------------------------------------------------
@@ -62,7 +64,7 @@ func TestE2E_NewUserLinks_FirstMessage_RoundTrip(t *testing.T) {
 	// invoke linker.CompleteLink directly to exercise the contract;
 	// this matches what the unit tests in handler/links_test.go do.
 	h.Linker.RegisterKnown("telegram", providerUserID)
-	link, err := h.Linker.CompleteLink(h.Ctx, codeOut.Code, "telegram", providerUserID)
+	link, err := testlink.Complete(h.Ctx, h.Linker, codeOut.Code, "telegram", providerUserID)
 	require.NoError(t, err)
 	require.Equal(t, tenantID, link.TenantID)
 	require.Equal(t, mosesUserID, link.MosesUserID)
@@ -131,21 +133,23 @@ func TestE2E_KeyRevoked_LinkDeactivated(t *testing.T) {
 	require.Error(t, err, "401 propagates so the webhook logs it")
 	require.ErrorIs(t, err, mosesclient.ErrUnauthorized)
 
-	// Link is now inactive with reason platform_401.
+	// Link is now inactive and marked "needs a new key" (stored key wiped).
 	row, err := h.Store.GetLinkByID(h.Ctx, tenantID, link.ID)
 	require.NoError(t, err)
 	require.False(t, row.IsActive)
 	require.NotNil(t, row.DeactivationReason)
-	assert.Equal(t, "platform_401", *row.DeactivationReason)
+	assert.Equal(t, "needs_new_key", *row.DeactivationReason)
 
-	// User received the revocation notice.
+	// The user is told plainly: a 401 is "expired or revoked", keys do expire.
 	sent := h.Telegram.Snapshot()
 	require.GreaterOrEqual(t, len(sent), 1)
-	assert.Contains(t, sent[0].Msg.Text, "revoked")
+	assert.Contains(t, sent[0].Msg.Text, "expired or been revoked")
+	assert.Contains(t, sent[0].Msg.Text, "7, 30 or 90 days")
 }
 
 // ---------------------------------------------------------------------------
-// 3. /autopilot start → status → stop (per-conversation auto-approve)
+// 3. /autopilot start|stop are refused (a person switches autopilot in Moses);
+//    /autopilot status only reads. Nothing is switched, nothing is called.
 // ---------------------------------------------------------------------------
 
 func TestE2E_AutopilotStartStop(t *testing.T) {
@@ -155,69 +159,52 @@ func TestE2E_AutopilotStartStop(t *testing.T) {
 	providerUserID := "tg-auto"
 	link := h.completeLinkE2E(t, tenantID, mosesUserID, providerUserID, "mcp-user-auto")
 
-	// /autopilot start — binds a conversation and flips its auto-approve flag.
-	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(providerUserID, "/autopilot start", "ap-1")))
+	for i, cmd := range []string{"/autopilot start", "/autopilot stop"} {
+		require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(providerUserID, cmd, fmt.Sprintf("ap-%d", i))))
+		sent := h.Telegram.Snapshot()
+		assert.Contains(t, sent[len(sent)-1].Msg.Text, "Autopilot is switched in Moses, not from this chat", cmd)
+	}
 
+	// Nothing was switched and the platform was never asked.
+	snap := h.Backend.state.snapshot()
+	assert.Equal(t, 0, snap.setAutopilotCalls, "the platform refuses keys; the bot does not even try")
+	assert.Equal(t, 0, snap.createConvCalls, "a refused command opens no conversation")
 	state, err := h.Store.ListByLink(h.Ctx, link.ID)
 	require.NoError(t, err)
-	require.Len(t, state, 1)
-	require.NotNil(t, state[0].MosesConversationID, "start must bind a conversation")
-	require.True(t, state[0].AutopilotEnabled, "start must mirror the flag on")
-	require.Nil(t, state[0].AutopilotSessionID, "the session column is retired")
-	assert.GreaterOrEqual(t, h.Backend.state.snapshot().createConvCalls, 1)
-	assert.GreaterOrEqual(t, h.Backend.state.snapshot().setAutopilotCalls, 1)
+	for _, st := range state {
+		assert.False(t, st.AutopilotEnabled)
+	}
 
+	// /autopilot status still answers (read-only), without suggesting a start command.
+	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(providerUserID, "/autopilot status", "ap-s")))
 	sent := h.Telegram.Snapshot()
-	require.GreaterOrEqual(t, len(sent), 1)
-	assert.Contains(t, sent[0].Msg.Text, "Autopilot is ON")
-
-	// /autopilot status — the platform reports the flag as ON.
-	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(providerUserID, "/autopilot status", "ap-2")))
-	sent = h.Telegram.Snapshot()
-	assert.Contains(t, sent[len(sent)-1].Msg.Text, "Autopilot is ON")
-
-	// /autopilot stop — flips it off.
-	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(providerUserID, "/autopilot stop", "ap-3")))
-	state, err = h.Store.ListByLink(h.Ctx, link.ID)
-	require.NoError(t, err)
-	require.False(t, state[0].AutopilotEnabled, "stop should disable the flag")
-
-	sent = h.Telegram.Snapshot()
-	assert.Contains(t, sent[len(sent)-1].Msg.Text, "Autopilot is OFF")
+	last := sent[len(sent)-1].Msg.Text
+	assert.Contains(t, last, "Autopilot is off")
+	assert.NotContains(t, last, "/autopilot start")
 }
 
 // ---------------------------------------------------------------------------
-// 4. Per-conversation independence: two users enable autopilot without any
-//    cross-user refusal (the old tenant-singleton model is gone).
+// 4. Two users: neither can switch autopilot from chat, and neither affects the other.
 // ---------------------------------------------------------------------------
 
 func TestE2E_Autopilot_PerConversationIndependent(t *testing.T) {
 	h := newHarness(t)
 	tenantID := uuid.New()
-	userA := uuid.New()
-	userB := uuid.New()
-	linkA := h.completeLinkE2E(t, tenantID, userA, "tg-A", "mcp-user-A")
-	linkB := h.completeLinkE2E(t, tenantID, userB, "tg-B", "mcp-user-B")
+	linkA := h.completeLinkE2E(t, tenantID, uuid.New(), "tg-A", "mcp-user-A")
+	linkB := h.completeLinkE2E(t, tenantID, uuid.New(), "tg-B", "mcp-user-B")
 
-	// User A enables autopilot.
-	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg("tg-A", "/autopilot start", "tsa-1")))
-	aSnapshot := h.Telegram.Snapshot()
-	require.GreaterOrEqual(t, len(aSnapshot), 1)
-	assert.Contains(t, aSnapshot[len(aSnapshot)-1].Msg.Text, "Autopilot is ON")
-
-	// User B enables autopilot too — no refusal, fully independent.
-	require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg("tg-B", "/autopilot start", "tsb-1")))
-	bSnapshot := h.Telegram.Snapshot()
-	last := bSnapshot[len(bSnapshot)-1].Msg.Text
-	assert.Contains(t, last, "Autopilot is ON")
-	assert.NotContains(t, last, "another user", "the tenant-singleton refusal is gone")
-
-	// Both links carry their own enabled flag.
+	for i, u := range []string{"tg-A", "tg-B"} {
+		require.NoError(t, h.Inbound.HandleInbound(h.Ctx, inboundMsg(u, "/autopilot start", fmt.Sprintf("ts-%d", i))))
+		sent := h.Telegram.Snapshot()
+		assert.Contains(t, sent[len(sent)-1].Msg.Text, "Autopilot is switched in Moses, not from this chat", u)
+	}
+	assert.Equal(t, 0, h.Backend.state.snapshot().setAutopilotCalls)
 	for _, lk := range []uuid.UUID{linkA.ID, linkB.ID} {
 		st, err := h.Store.ListByLink(h.Ctx, lk)
 		require.NoError(t, err)
-		require.Len(t, st, 1)
-		assert.True(t, st[0].AutopilotEnabled)
+		for _, row := range st {
+			assert.False(t, row.AutopilotEnabled)
+		}
 	}
 }
 
@@ -236,8 +223,11 @@ func TestE2E_PushFromMM_ReachesUser(t *testing.T) {
 		"moses_user_id": mosesUserID.String(),
 		"text":          "deploy succeeded",
 	}
+	// The platform's workspace-tool proxy stamps the calling user (the person
+	// whose chat calls the tool) and the tenant; the tools act only for that user.
 	resp := postJSON(t, pushSrv, "/api/v1/push/message", body, map[string]string{
 		"X-Moses-Tenant-ID": tenantID.String(),
+		"X-Moses-User-ID":   mosesUserID.String(),
 	})
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -286,6 +276,7 @@ func TestE2E_PushCrossTenant_Rejected(t *testing.T) {
 		"text":          "should not be sent",
 	}, map[string]string{
 		"X-Moses-Tenant-ID": tenantB.String(),
+		"X-Moses-User-ID":   mosesUserID.String(),
 	})
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -297,14 +288,16 @@ func TestE2E_PushCrossTenant_Rejected(t *testing.T) {
 	require.Empty(t, h.Telegram.Snapshot(), "no provider call must have been made")
 
 	// Scenario B: /workspace/links/:id/notify against a cross-tenant link id
-	// → 403 (this is the audit signal documented in SPEC §7).
+	// → 404: the lookup is tenant-scoped, so another tenant's link simply does
+	// not exist for the caller (the bot never confirms a foreign link id).
 	resp2 := postJSON(t, pushSrv,
 		"/api/v1/workspace/links/"+link.ID.String()+"/notify",
 		map[string]any{"text": "ping"},
-		map[string]string{"X-Moses-Tenant-ID": tenantB.String()},
+		map[string]string{"X-Moses-Tenant-ID": tenantB.String(), "X-Moses-User-ID": mosesUserID.String()},
 	)
 	defer resp2.Body.Close()
-	require.Equal(t, http.StatusForbidden, resp2.StatusCode)
+	require.Equal(t, http.StatusNotFound, resp2.StatusCode)
+	require.Empty(t, h.Telegram.Snapshot())
 }
 
 // ---------------------------------------------------------------------------
@@ -386,16 +379,16 @@ func TestE2E_BruteForceLink_15MinLockout(t *testing.T) {
 	// provider webhook handler is intended to hit; see scenario 1 note).
 	h.Linker.RegisterKnown("telegram", "tg-brute")
 	for i := 0; i < 3; i++ {
-		_, err := h.Linker.CompleteLink(h.Ctx, "deadbe", "telegram", "tg-brute")
+		_, err := testlink.Complete(h.Ctx, h.Linker, "deadbe", "telegram", "tg-brute")
 		require.Error(t, err)
 		require.ErrorIs(t, err, linker.ErrInvalidCode)
 	}
 	// 4th attempt — even with a fresh valid code — must hit lockout.
 	tenantID := uuid.New()
 	mosesUserID := uuid.New()
-	code, _, err := h.Linker.CreateCode(h.Ctx, tenantID, mosesUserID, "mcp-key", nil, 60*time.Second)
+	code, _, err := testlink.Code(h.Ctx, h.Linker, tenantID, mosesUserID, "mcp-key", 60*time.Second)
 	require.NoError(t, err)
-	_, err = h.Linker.CompleteLink(h.Ctx, code, "telegram", "tg-brute")
+	_, err = testlink.Complete(h.Ctx, h.Linker, code, "telegram", "tg-brute")
 	require.ErrorIs(t, err, linker.ErrLockedOut, "lockout must block even a valid code")
 }
 
@@ -409,12 +402,12 @@ func TestE2E_PendingCode_TTL(t *testing.T) {
 	mosesUserID := uuid.New()
 	providerUserID := "tg-ttl"
 
-	code, _, err := h.Linker.CreateCode(h.Ctx, tenantID, mosesUserID, "mcp-key", nil, 50*time.Millisecond)
+	code, _, err := testlink.Code(h.Ctx, h.Linker, tenantID, mosesUserID, "mcp-key", 50*time.Millisecond)
 	require.NoError(t, err)
 	time.Sleep(100 * time.Millisecond)
 
 	h.Linker.RegisterKnown("telegram", providerUserID)
-	_, err = h.Linker.CompleteLink(h.Ctx, code, "telegram", providerUserID)
+	_, err = testlink.Complete(h.Ctx, h.Linker, code, "telegram", providerUserID)
 	require.ErrorIs(t, err, linker.ErrExpired)
 }
 
@@ -435,10 +428,10 @@ func TestE2E_WorkspaceToolName(t *testing.T) {
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&spec))
 
 	wanted := map[string]bool{
-		"pushMessage":         false,
-		"listLinks":           false,
-		"notifyLink":          false,
-		"listRecentMessages":  false,
+		"pushMessage":        false,
+		"listLinks":          false,
+		"notifyLink":         false,
+		"listRecentMessages": false,
 	}
 
 	paths, ok := spec["paths"].(map[string]any)
@@ -497,9 +490,9 @@ func TestE2E_SlashCommands_CoverDispatch(t *testing.T) {
 	link := h.completeLinkE2E(t, tenantID, mosesUserID, providerUserID, "mcp-key-slash")
 
 	cases := []struct {
-		name    string
-		text    string
-		want    string
+		name string
+		text string
+		want string
 	}{
 		{"help", "/help", "Commands"},
 		{"use", "/use prod", "Multi-tenant switching"},

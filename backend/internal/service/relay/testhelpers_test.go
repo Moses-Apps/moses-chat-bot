@@ -45,5 +45,5 @@ func newCryptoEnvelope(t *testing.T) *crypto.Envelope {
 // must wire a real *db.Store fixture instead.
 func newOfflineLinker(t *testing.T, env *crypto.Envelope) *linker.Linker {
 	t.Helper()
-	return linker.New(nil, env, nil)
+	return linker.New(nil, env)
 }

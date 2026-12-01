@@ -53,7 +53,7 @@ service:
 secrets:
   secretNames: []
 
-# Resources (matches moses-app.config.json §13)
+# Resources (matches moses-app.config.json services.*.resources)
 resources:
   frontend:
     requests:
@@ -79,6 +79,26 @@ env:
 
 postgres:
   enabled: true
+  # postgres:alpine runs as uid/gid 70. The image stays on 16: a persisted data
+  # directory cannot be opened by another major version (that needs a dump and
+  # restore), so a tag bump here would break existing installs.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [ALL]
+    seccompProfile:
+      type: RuntimeDefault
+    readOnlyRootFilesystem: true
   image:
     repository: postgres
     tag: "16-alpine"
@@ -121,5 +141,47 @@ masterKey:
 # check because the moses-backend SA cannot get those resources in a tenant
 # project namespace.
 
-podSecurityContext: {}
-securityContext: {}
+# The platform writes env.* (single image) and globalEnv.* (multi image, this
+# chart). globalEnv carries MOSES_INTERNAL_API_BASE, MOSES_API_BASE,
+# MOSES_DEPLOYED, MOSES_EDGE_URL, MOSES_APP_HOSTNAME, MOSES_APP_LINK_*; every
+# name is rendered once (see _helpers.tpl: extraEnv).
+globalEnv:
+  # One request-body cap for the frontend proxy and the backend.
+  MOSES_MAX_BODY_BYTES: "1048576"
+
+# Hardening (platform workload policy + the templates' verify_helm_security):
+# no service account token, non-root numeric ids, no privilege escalation, all
+# capabilities dropped, RuntimeDefault seccomp, read-only root filesystem with
+# an emptyDir at /tmp.
+automountServiceAccountToken: false
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+  seccompProfile:
+    type: RuntimeDefault
+  readOnlyRootFilesystem: true
+
+# Per-component overrides merged over the defaults above.
+frontend:
+  # nginx:alpine's "nginx" user.
+  podSecurityContext:
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+  securityContext:
+    runAsUser: 101
+    runAsGroup: 101
+backend:
+  podSecurityContext: {}
+  securityContext: {}

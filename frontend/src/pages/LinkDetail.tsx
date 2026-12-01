@@ -143,8 +143,10 @@ export default function LinkDetail(): ReactElement {
                     Unlink this chat
                   </h3>
                   <p className="mt-1 text-sm text-moses-text-muted">
-                    The chat will stop relaying messages, and the underlying
-                    Moses API key will be revoked. You can re-link any time.
+                    The chat will stop relaying messages and the bot deletes the
+                    stored key. The key itself stays valid in Moses until you
+                    revoke it there (Settings, API keys). You can re-link any
+                    time.
                   </p>
                   {unlinkError && (
                     <p role="alert" className="mt-2 text-sm text-moses-status-error">
@@ -168,7 +170,7 @@ export default function LinkDetail(): ReactElement {
       <ConfirmDialog
         open={confirmOpen}
         title="Unlink this chat?"
-        description="You'll need to re-link to use it again. The API key will be revoked from Moses."
+        description="You'll need to re-link to use it again. The bot deletes the stored key; revoke the key in Moses (Settings, API keys) to cancel it there too."
         confirmLabel="Unlink"
         destructive
         busy={unlinkBusy}

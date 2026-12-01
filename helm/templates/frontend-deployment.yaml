@@ -25,51 +25,50 @@ spec:
         {{- end }}
         moses-manager.eu/managed-by: moses
     spec:
-      {{- with .Values.podSecurityContext }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml (mergeOverwrite (deepCopy .Values.podSecurityContext) (.Values.frontend.podSecurityContext | default dict)) | nindent 8 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
       containers:
         - name: frontend
-          {{- with .Values.securityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- toYaml (mergeOverwrite (deepCopy .Values.securityContext) (.Values.frontend.securityContext | default dict)) | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           image: "{{ .Values.images.frontend.repository }}:{{ .Values.images.frontend.tag }}"
           imagePullPolicy: {{ .Values.images.frontend.pullPolicy }}
           ports:
             - name: http
               containerPort: {{ .Values.service.frontend.port }}
               protocol: TCP
-          {{- if .Values.secrets.secretNames }}
-          envFrom:
-            {{- include "moses-chat-bot.envFromSecrets" . | nindent 12 }}
-          {{- end }}
+          {{- /* No envFrom: secrets (Telegram token, platform API key) are
+                 BACKEND-ONLY. The nginx container serves static files and
+                 proxies /api; it must never hold them. */}}
           env:
             - name: MOSES_BASE_PATH
-              value: {{ .Values.moses.basePath | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_BASE_PATH" "fallback" .Values.moses.basePath) | quote }}
             - name: BASE_URL
-              value: {{ .Values.moses.basePath | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "BASE_URL" "fallback" .Values.moses.basePath) | quote }}
             - name: MOSES_APP_SLUG
-              value: {{ .Values.moses.appSlug | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_APP_SLUG" "fallback" .Values.moses.appSlug) | quote }}
             - name: MOSES_TENANT_ID
-              value: {{ .Values.moses.tenantId | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_TENANT_ID" "fallback" .Values.moses.tenantId) | quote }}
             - name: MOSES_CHART_ID
-              value: {{ .Values.moses.chartId | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_CHART_ID" "fallback" .Values.moses.chartId) | quote }}
             - name: MOSES_EMBEDDING_FRAMING
-              value: {{ .Values.moses.embedding.framing | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_EMBEDDING_FRAMING" "fallback" .Values.moses.embedding.framing) | quote }}
             - name: MOSES_EMBEDDING_ALLOWED_ANCESTORS
-              value: {{ join " " .Values.moses.embedding.allowedAncestors | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_EMBEDDING_ALLOWED_ANCESTORS" "fallback" (join " " .Values.moses.embedding.allowedAncestors)) | quote }}
             - name: MOSES_EMBEDDING_REPORT_URI
-              value: {{ .Values.moses.embedding.reportUri | quote }}
+              value: {{ include "moses-chat-bot.globalOr" (dict "ctx" . "name" "MOSES_EMBEDDING_REPORT_URI" "fallback" .Values.moses.embedding.reportUri) | quote }}
             - name: BACKEND_SERVICE_HOST
               value: "{{ include "moses-chat-bot.fullname" . }}-backend"
             - name: BACKEND_SERVICE_PORT
               value: {{ .Values.service.backend.port | quote }}
-            {{- range $key, $value := .Values.env.frontend }}
-            - name: {{ $key }}
-              value: {{ $value | quote }}
-            {{- end }}
+            {{- include "moses-chat-bot.extraEnv" (dict "ctx" . "component" .Values.env.frontend "reserved" (list "MOSES_BASE_PATH" "BASE_URL" "MOSES_APP_SLUG" "MOSES_TENANT_ID" "MOSES_CHART_ID" "MOSES_EMBEDDING_FRAMING" "MOSES_EMBEDDING_ALLOWED_ANCESTORS" "MOSES_EMBEDDING_REPORT_URI" "BACKEND_SERVICE_HOST" "BACKEND_SERVICE_PORT")) | nindent 12 }}
           startupProbe:
             httpGet:
               path: /health

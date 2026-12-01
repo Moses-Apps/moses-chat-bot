@@ -15,6 +15,7 @@ import (
 	"moses-chat-bot/backend/internal/db"
 	"moses-chat-bot/backend/internal/handler/middleware"
 	"moses-chat-bot/backend/internal/service/linker"
+	"moses-chat-bot/backend/internal/service/linker/testlink"
 )
 
 // stampIdentity is a tiny middleware that mimics what RequireUser would
@@ -25,7 +26,6 @@ func stampIdentity(userID, tenantID uuid.UUID) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := context.WithValue(r.Context(), middleware.UserIDKey, userID)
 			ctx = context.WithValue(ctx, middleware.TenantIDKey, tenantID)
-			ctx = context.WithValue(ctx, middleware.BearerKey, "test-bearer")
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -37,7 +37,7 @@ func newHandlerServer(t *testing.T, userID, tenantID uuid.UUID) (*httptest.Serve
 	resetHandlerDB(t, pool)
 	store := db.NewStore(pool)
 	env := newTestEnvelope(t)
-	l := linker.New(store, env, nil)
+	l := linker.New(store, env)
 
 	links := NewLinks(l, store)
 	protected := http.NewServeMux()
@@ -93,7 +93,7 @@ func TestPollCodeHandler_Pending_200(t *testing.T) {
 	user := uuid.New()
 	srv, l, _ := newHandlerServer(t, user, tenant)
 
-	code, _, err := l.CreateCode(context.Background(), tenant, user, "plat", nil, 60*time.Second)
+	code, _, err := testlink.Code(context.Background(), l, tenant, user, "plat", 60*time.Second)
 	require.NoError(t, err)
 
 	resp, err := http.Get(srv.URL + "/api/v1/links/codes/" + code)
@@ -112,7 +112,7 @@ func TestPollCodeHandler_Expired_410(t *testing.T) {
 	user := uuid.New()
 	srv, l, _ := newHandlerServer(t, user, tenant)
 
-	code, _, err := l.CreateCode(context.Background(), tenant, user, "plat", nil, 30*time.Millisecond)
+	code, _, err := testlink.Code(context.Background(), l, tenant, user, "plat", 30*time.Millisecond)
 	require.NoError(t, err)
 	time.Sleep(60 * time.Millisecond)
 
@@ -135,10 +135,10 @@ func TestDeleteLinkHandler_204(t *testing.T) {
 	user := uuid.New()
 	srv, l, _ := newHandlerServer(t, user, tenant)
 
-	code, _, err := l.CreateCode(context.Background(), tenant, user, "plat", nil, 60*time.Second)
+	code, _, err := testlink.Code(context.Background(), l, tenant, user, "plat", 60*time.Second)
 	require.NoError(t, err)
 	l.RegisterKnown("telegram", "tg-del")
-	link, err := l.CompleteLink(context.Background(), code, "telegram", "tg-del")
+	link, err := testlink.Complete(context.Background(), l, code, "telegram", "tg-del")
 	require.NoError(t, err)
 
 	req, err := http.NewRequest(http.MethodDelete, srv.URL+"/api/v1/links/"+link.ID.String(), nil)
@@ -165,10 +165,10 @@ func TestListLinksHandler_TenantIsolated(t *testing.T) {
 	user := uuid.New()
 	srv, l, _ := newHandlerServer(t, user, tenantA)
 
-	codeA, _, err := l.CreateCode(context.Background(), tenantA, user, "plat", nil, 60*time.Second)
+	codeA, _, err := testlink.Code(context.Background(), l, tenantA, user, "plat", 60*time.Second)
 	require.NoError(t, err)
 	l.RegisterKnown("telegram", "tg-iso")
-	_, err = l.CompleteLink(context.Background(), codeA, "telegram", "tg-iso")
+	_, err = testlink.Complete(context.Background(), l, codeA, "telegram", "tg-iso")
 	require.NoError(t, err)
 
 	resp, err := http.Get(srv.URL + "/api/v1/links")
@@ -196,10 +196,10 @@ func TestSearchMessages_LinkScoped_OK(t *testing.T) {
 	srv, l, store := newHandlerServer(t, user, tenant)
 	ctx := context.Background()
 
-	code, _, err := l.CreateCode(ctx, tenant, user, "plat", nil, 60*time.Second)
+	code, _, err := testlink.Code(ctx, l, tenant, user, "plat", 60*time.Second)
 	require.NoError(t, err)
 	l.RegisterKnown("telegram", "tg-msg")
-	link, err := l.CompleteLink(ctx, code, "telegram", "tg-msg")
+	link, err := testlink.Complete(ctx, l, code, "telegram", "tg-msg")
 	require.NoError(t, err)
 
 	_, err = store.InsertMessage(ctx, link.ID, "in", nil, nil, "hello from telegram", nil, nil)
@@ -237,10 +237,10 @@ func TestSearchMessages_ForeignLink_404(t *testing.T) {
 	srvA, l, store := newHandlerServer(t, userA, tenant)
 	ctx := context.Background()
 
-	code, _, err := l.CreateCode(ctx, tenant, userA, "plat", nil, 60*time.Second)
+	code, _, err := testlink.Code(ctx, l, tenant, userA, "plat", 60*time.Second)
 	require.NoError(t, err)
 	l.RegisterKnown("telegram", "tg-foreign")
-	link, err := l.CompleteLink(ctx, code, "telegram", "tg-foreign")
+	link, err := testlink.Complete(ctx, l, code, "telegram", "tg-foreign")
 	require.NoError(t, err)
 	_, err = store.InsertMessage(ctx, link.ID, "in", nil, nil, "private", nil, nil)
 	require.NoError(t, err)
@@ -260,10 +260,10 @@ func TestSearchMessages_AcrossUserLinks(t *testing.T) {
 	srv, l, store := newHandlerServer(t, user, tenant)
 	ctx := context.Background()
 
-	code, _, err := l.CreateCode(ctx, tenant, user, "plat", nil, 60*time.Second)
+	code, _, err := testlink.Code(ctx, l, tenant, user, "plat", 60*time.Second)
 	require.NoError(t, err)
 	l.RegisterKnown("telegram", "tg-search")
-	link, err := l.CompleteLink(ctx, code, "telegram", "tg-search")
+	link, err := testlink.Complete(ctx, l, code, "telegram", "tg-search")
 	require.NoError(t, err)
 	_, err = store.InsertMessage(ctx, link.ID, "in", nil, nil, "searchable", nil, nil)
 	require.NoError(t, err)

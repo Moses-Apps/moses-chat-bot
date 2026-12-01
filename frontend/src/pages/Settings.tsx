@@ -62,8 +62,9 @@ function SettingsBody(): ReactElement {
         subtitle="Which push categories the bot should send"
       >
         <p className="mb-2 text-xs text-moses-text-muted">
-          {/* TODO: gate outbound on these toggles once the MM-skill respects them. */}
-          Advisory for v1. The Moses Manager skill consults these before fanning out a push.
+          {/* TODO: gate outbound on these toggles once they are stored server-side. */}
+          Saved in this browser only. They are not sent to the bot or to Moses Manager yet, so they do
+          not change what is delivered to your chat.
         </p>
         <div className="divide-y divide-moses-border dark:divide-moses-border-dark">
           <Toggle

@@ -22,8 +22,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/google/uuid"
 
 	"moses-chat-bot/backend/internal/db"
 	"moses-chat-bot/backend/internal/handler"
@@ -35,6 +39,8 @@ import (
 	"moses-chat-bot/backend/internal/service/crypto"
 	"moses-chat-bot/backend/internal/service/linker"
 	"moses-chat-bot/backend/internal/service/relay"
+	"moses-chat-bot/backend/internal/service/retention"
+	"moses-chat-bot/backend/internal/version"
 )
 
 func main() {
@@ -69,19 +75,43 @@ func main() {
 	}
 	store := db.NewStore(pool)
 
-	mosesBase := os.Getenv("MOSES_PLATFORM_API_URL")
-	if mosesBase == "" {
-		mosesBase = "http://moses-backend.moses.svc.cluster.local:8080"
-	}
+	// The platform's cluster-internal API base. MOSES_INTERNAL_API_BASE is the
+	// platform's own contract; MOSES_PLATFORM_API_URL is the integration's
+	// envMapping name and kept as a fallback.
+	mosesBase := firstNonEmpty(
+		os.Getenv("MOSES_INTERNAL_API_BASE"),
+		os.Getenv("MOSES_PLATFORM_API_URL"),
+		"http://moses-backend.moses.svc.cluster.local:8080",
+	)
 	platformKey := os.Getenv("MOSES_PLATFORM_API_KEY")
-	var auth mosesclient.Auth
-	if platformKey != "" {
-		auth = mosesclient.BearerAuth{Token: platformKey}
-	}
-	mosesClient := mosesclient.NewClient(mosesBase, auth)
 
-	link := linker.New(store, envelope, mosesClient)
+	var tenantPin uuid.UUID
+	if raw := os.Getenv("MOSES_TENANT_ID"); raw != "" {
+		parsed, perr := uuid.Parse(raw)
+		if perr != nil {
+			log.Fatalf("MOSES_TENANT_ID is not a UUID")
+		}
+		tenantPin = parsed
+	} else if os.Getenv("MOSES_DEPLOYED") == "1" {
+		log.Fatalf("MOSES_DEPLOYED=1 but MOSES_TENANT_ID is unset: refusing to serve without knowing the tenant")
+	}
+	requireViewer := middleware.RequireViewer(middleware.ViewerConfig{
+		TenantID:  tenantPin,
+		AdminRole: os.Getenv("BOT_ADMIN_ROLE"),
+	})
+
+	link := linker.New(store, envelope)
 	link.StartCleanupSweeper(ctx)
+
+	// Message history expires (BOT_MESSAGE_RETENTION_DAYS, default 30; 0 keeps
+	// everything). It is the most sensitive thing the bot stores.
+	retentionDays := 30
+	if raw := strings.TrimSpace(os.Getenv("BOT_MESSAGE_RETENTION_DAYS")); raw != "" {
+		if n, perr := strconv.Atoi(raw); perr == nil && n >= 0 {
+			retentionDays = n
+		}
+	}
+	go retention.New(store, retentionDays).Run(ctx)
 
 	// Provider registry + relay sender wire the workspace-tool push surface.
 	// v1 ships Telegram only; the registry is left empty when no adapters are
@@ -100,8 +130,17 @@ func main() {
 
 	inbound := relay.NewInbound(
 		store, sender, envelope, link, providerRegistry, chatFactory,
-		relay.InboundOpts{Logger: logger},
+		relay.InboundOpts{
+			Logger: logger,
+			// Cost control: model turns per chat per minute (BYOK tokens are
+			// the person's money). 0 or unset = the relay default (20).
+			MaxInboundPerMinute: envInt("BOT_MAX_INBOUND_PER_MINUTE"),
+			// Daily cap per Moses user, counted from stored rows (default 300).
+			MaxInboundPerDay: envInt("BOT_MAX_INBOUND_PER_DAY"),
+		},
 	)
+	inbound.SetBackgroundContext(ctx)
+	defer inbound.StopFollowUps()
 
 	// Autopilot service: /autopilot start|stop|status flip the per-conversation
 	// auto-approve flag on the platform (decoupled-autopilot model). There is no
@@ -141,6 +180,15 @@ func main() {
 	if _, err := botConfigSvc.LoadAtStartup(ctx, os.Getenv("TELEGRAM_BOT_TOKEN"), os.Getenv("TELEGRAM_WEBHOOK_SECRET")); err != nil {
 		log.Fatalf("telegram bot config load: %v", err)
 	}
+	// In-flight waits and follow-up watchers do not survive a restart: tell the
+	// people whose last message may have gone unanswered.
+	if botConfigSvc.ActiveAdapter() != nil {
+		go func() {
+			if n := inbound.ResumeNotice(ctx); n > 0 {
+				logger.Info("told people their last answer may have been lost in the restart", slog.Int("count", n))
+			}
+		}()
+	}
 	if botConfigSvc.ActiveAdapter() == nil {
 		logger.Warn("no telegram bot connected; a tenant admin can connect one via the in-app wizard")
 	}
@@ -173,16 +221,20 @@ func main() {
 
 	protected := http.NewServeMux()
 	linksHandler := handler.NewLinks(link, store)
+	linksHandler.Inspect = func(ctx context.Context, key string) (*mosesclient.KeyInfo, error) {
+		return mosesclient.NewClient(mosesBase, mosesclient.BearerAuth{Token: key}).InspectKey(ctx)
+	}
 	linksHandler.Register(protected)
-	mux.Handle("/api/v1/links/", middleware.RequireUser(mosesClient)(protected))
-	mux.Handle("/api/v1/links", middleware.RequireUser(mosesClient)(protected))
+	mux.Handle("/api/v1/links/", requireViewer(protected))
+	mux.Handle("/api/v1/links", requireViewer(protected))
+	mux.Handle("GET /api/v1/session", requireViewer(http.HandlerFunc(handler.HandleSession)))
 
 	// Global cross-link message list/search for the in-app Messages page.
 	// Separate mux + mount because /api/v1/messages is outside the
 	// /api/v1/links prefix the protected mux is bound to.
 	messagesMux := http.NewServeMux()
 	linksHandler.RegisterMessages(messagesMux)
-	mux.Handle("/api/v1/messages", middleware.RequireUser(mosesClient)(messagesMux))
+	mux.Handle("/api/v1/messages", requireViewer(messagesMux))
 
 	// Telegram bot configuration (moses-chat-bot-qcq): GET /info is a tenant
 	// read for any member; POST/DELETE /connect are tenant-admin gated.
@@ -193,8 +245,8 @@ func main() {
 	tgConfigMux := http.NewServeMux()
 	tgConfigHandler.Register(tgConfigMux)
 	mux.Handle("GET /api/v1/provider/telegram/info",
-		middleware.RequireUser(mosesClient)(tgConfigMux))
-	tgAdminGated := middleware.RequireUser(mosesClient)(middleware.RequireTenantAdmin(tgConfigMux))
+		requireViewer(tgConfigMux))
+	tgAdminGated := requireViewer(middleware.RequireAdmin(tgConfigMux))
 	mux.Handle("POST /api/v1/provider/telegram/connect", tgAdminGated)
 	mux.Handle("DELETE /api/v1/provider/telegram/connect", tgAdminGated)
 
@@ -209,15 +261,20 @@ func main() {
 	// Local-dev escape hatch: set BOT_PLATFORM_AUTH_DISABLED=true to bypass
 	// the bearer (the middleware logs a warn on every request when set).
 	pushMux := http.NewServeMux()
-	handler.NewPush(store, sender).Register(pushMux)
+	push := handler.NewPush(store, sender)
+	push.TenantPin = tenantPin
+	push.Register(pushMux)
 	pushWrapped := middleware.RequirePlatformAPIKey(platformKey)(middleware.MosesHeaders(pushMux))
 	mux.Handle("/api/v1/push/", pushWrapped)
 	mux.Handle("/api/v1/workspace/", pushWrapped)
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           mux,
+		Handler:           middleware.RejectCrossSite(middleware.LimitRequestBody(mux)),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
@@ -238,5 +295,23 @@ func main() {
 func handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"ok":true}`))
+	_, _ = w.Write([]byte(`{"ok":true,"version":"` + version.Version + `"}`))
+}
+
+// envInt reads a positive integer from the environment; 0 when unset or invalid.
+func envInt(name string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name)))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

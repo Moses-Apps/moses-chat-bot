@@ -1,22 +1,16 @@
-// Outer layout: top header (app name + breadcrumb + connection status indicator)
-// and a main content slot with Bento-grid-style padding.
-//
-// The connection-status indicator uses a derived heuristic: any unhandled
-// fetch error within the next ~30s could flip it; for T-FE-1 we just expose
-// the slot via StatusBadge so T-FE-2 can wire the real state.
+// Outer layout: top header (app name + breadcrumb) and a main content slot with
+// Bento-grid-style padding. There is deliberately no "connected" badge: being
+// inside an iframe says nothing about whether the bot can reach Moses.
 
 import type { ReactNode, ReactElement } from 'react';
 import { Link } from 'react-router-dom';
-import StatusBadge from '@/components/StatusBadge';
 import Breadcrumb from './Breadcrumb';
-import { isEmbedded } from '@/lib/iframe';
 
 interface PageShellProps {
   children: ReactNode;
 }
 
 export function PageShell({ children }: PageShellProps): ReactElement {
-  const embedded = isEmbedded();
   return (
     <div className="flex min-h-full flex-col bg-moses-surface text-moses-text dark:bg-moses-surface-dark dark:text-moses-text-inverse">
       <a
@@ -42,10 +36,6 @@ export function PageShell({ children }: PageShellProps): ReactElement {
             </span>
             <Breadcrumb />
           </div>
-          <StatusBadge
-            status={embedded ? 'active' : 'pending'}
-            label={embedded ? 'Connected to Moses' : 'Standalone'}
-          />
         </div>
       </header>
       <main id="main" tabIndex={-1} role="main" className="flex-1 focus:outline-none">

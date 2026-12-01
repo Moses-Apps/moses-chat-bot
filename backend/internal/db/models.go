@@ -7,14 +7,27 @@ import (
 )
 
 type PendingLink struct {
-	Code            string    `db:"code"`
-	MosesUserID     uuid.UUID `db:"moses_user_id"`
-	TenantID        uuid.UUID `db:"tenant_id"`
-	EncryptedAPIKey []byte    `db:"encrypted_api_key"`
-	EncryptionKeyID string    `db:"encryption_key_id"`
+	Code            string     `db:"code"`
+	MosesUserID     uuid.UUID  `db:"moses_user_id"`
+	TenantID        uuid.UUID  `db:"tenant_id"`
+	EncryptedAPIKey []byte     `db:"encrypted_api_key"`
+	EncryptionKeyID string     `db:"encryption_key_id"`
 	APIKeyIDHint    *uuid.UUID `db:"api_key_id_hint"`
-	ExpiresAt       time.Time `db:"expires_at"`
-	CreatedAt       time.Time `db:"created_at"`
+	ExpiresAt       time.Time  `db:"expires_at"`
+	CreatedAt       time.Time  `db:"created_at"`
+
+	// KeyOwnerID is the Moses user the bot verified the key belongs to.
+	KeyOwnerID    *uuid.UUID `db:"key_owner_id"`
+	MosesUserName *string    `db:"moses_user_name"`
+	WorkspaceName *string    `db:"workspace_name"`
+
+	// The provider account that claimed the code, and the two confirmations.
+	ClaimedProvider       *string    `db:"claimed_provider"`
+	ClaimedProviderUserID *string    `db:"claimed_provider_user_id"`
+	ClaimedProviderName   *string    `db:"claimed_provider_name"`
+	ClaimedAt             *time.Time `db:"claimed_at"`
+	ProviderConfirmedAt   *time.Time `db:"provider_confirmed_at"`
+	MosesConfirmedAt      *time.Time `db:"moses_confirmed_at"`
 }
 
 type ChatRelayLink struct {
@@ -31,6 +44,7 @@ type ChatRelayLink struct {
 	CreatedAt          time.Time  `db:"created_at"`
 	DeactivatedAt      *time.Time `db:"deactivated_at"`
 	DeactivationReason *string    `db:"deactivation_reason"`
+	KeyOwnerID         *uuid.UUID `db:"key_owner_id"`
 }
 
 type ChatRelayMessage struct {

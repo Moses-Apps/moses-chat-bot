@@ -87,7 +87,7 @@ export default function ConnectTelegram(): ReactElement {
 
   // Admin gate (server state). Fail closed: a viewer error → forbidden.
   const viewer = useViewer();
-  const isAdmin = viewer.data?.isTenantAdmin ?? false;
+  const isAdmin = viewer.data?.isAdmin ?? false;
 
   // Only an admin loads the connection state — mirrors the original flow where
   // getTelegramInfo is never called for a non-admin viewer.
@@ -147,12 +147,12 @@ export default function ConnectTelegram(): ReactElement {
     return (
       <div className="grid grid-cols-1 gap-4">
         <BentoCard
-          title="Tenant admin required"
+          title="Admin role required"
           subtitle="Only administrators can connect a Telegram bot"
         >
           <p className="text-sm text-moses-text-muted">
             Connecting a Telegram bot for the whole workspace is an
-            administrator action. Ask a tenant admin to set this up.
+            administrator action. Ask a workspace administrator to grant you the admin role for this app (Moses, app access), or to set this up themselves.
           </p>
           {displayError && (
             <p role="alert" className="mt-3 text-sm text-moses-status-error">

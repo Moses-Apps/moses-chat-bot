@@ -147,9 +147,9 @@ type fakeMosesClient struct {
 	mu sync.Mutex
 
 	// CreateConversation
-	createConv   *mosesclient.Conversation
-	createErr    error
-	createCalls  atomic.Int32
+	createConv  *mosesclient.Conversation
+	createErr   error
+	createCalls atomic.Int32
 
 	// SetConversationAutopilot
 	setErr     error
@@ -300,119 +300,41 @@ func apiErr(status int) error {
 }
 
 // ---------------------------------------------------------------------
-// Start tests
+// Start / Stop: autopilot is a person's decision in Moses. The platform
+// refuses it to every API key (person_session_required), and a messenger
+// switch would let text from a phone auto-approve Manager's actions. The bot
+// says so instead of trying.
 // ---------------------------------------------------------------------
 
-func TestStart_NoConversation_CreatesOne_EnablesFlag(t *testing.T) {
+func TestStart_IsTruthfullyRefused_NoPlatformCall_NoState(t *testing.T) {
 	fx := newFixture(t)
-	convID := uuid.New()
-	fx.moses.createConv = &mosesclient.Conversation{ID: convID, CreatedAt: time.Now()}
-
 	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Contains(t, reply, "Autopilot is ON")
-	assert.NotContains(t, reply, "session", "no autonomous session in the decoupled model")
-
-	// A conversation was created and bound, the flag was set, and the local
-	// mirror reflects it.
-	assert.Equal(t, int32(1), fx.moses.createCalls.Load())
-	assert.Equal(t, int32(1), fx.moses.setCalls.Load())
-	assert.True(t, fx.moses.lastSetVal, "Start must enable, not disable")
-
-	state := fx.store.getState(fx.link.ID, "chat-1")
-	require.NotNil(t, state)
-	require.NotNil(t, state.MosesConversationID)
-	assert.Equal(t, convID, *state.MosesConversationID)
-	assert.True(t, state.AutopilotEnabled)
-	assert.Nil(t, state.AutopilotSessionID, "the session column is retired")
+	assert.Contains(t, reply, "in Moses")
+	assert.Contains(t, reply, "signed in")
+	assert.Equal(t, int32(0), fx.moses.createCalls.Load(), "must not create a conversation for a refused command")
+	assert.Equal(t, int32(0), fx.moses.setCalls.Load(), "must not call the platform: it refuses keys by design")
+	assert.Nil(t, fx.store.getState(fx.link.ID, "chat-1"), "no local state change")
 }
 
-func TestStart_ExistingConversation_ReusesIt_NoCreate(t *testing.T) {
-	fx := newFixture(t)
-	convID := uuid.New()
-	fx.seedConversation(t, "chat-1", convID, false)
-
-	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
-	require.NoError(t, err)
-	assert.Contains(t, reply, "Autopilot is ON")
-
-	assert.Equal(t, int32(0), fx.moses.createCalls.Load(), "must reuse the bound conversation")
-	assert.Equal(t, int32(1), fx.moses.setCalls.Load())
-
-	state := fx.store.getState(fx.link.ID, "chat-1")
-	require.NotNil(t, state)
-	assert.Equal(t, convID, *state.MosesConversationID)
-	assert.True(t, state.AutopilotEnabled)
-}
-
-func TestStart_PermissionDenied_403_SurfacesFriendly_NoPersist(t *testing.T) {
-	fx := newFixture(t)
-	fx.seedConversation(t, "chat-1", uuid.New(), false)
-	fx.moses.setErr = apiErr(http.StatusForbidden)
-
-	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
-	require.NoError(t, err, "a 403 collapses to a friendly reply, not an error return")
-	assert.Contains(t, reply, "permission")
-
-	state := fx.store.getState(fx.link.ID, "chat-1")
-	require.NotNil(t, state)
-	assert.False(t, state.AutopilotEnabled, "flag must not be mirrored on when the platform refused")
-}
-
-func TestStart_Revoked_401_DeactivatesLink(t *testing.T) {
-	fx := newFixture(t)
-	fx.seedConversation(t, "chat-1", uuid.New(), false)
-	fx.moses.setErr = apiErr(http.StatusUnauthorized)
-
-	reply, err := fx.svc.Start(context.Background(), fx.link, "chat-1")
-	require.NoError(t, err)
-	assert.Contains(t, reply, "revoked")
-
-	reason, ok := fx.store.deactivationReason(fx.link.ID)
-	require.True(t, ok)
-	assert.Equal(t, "platform_401", reason)
-}
-
-// ---------------------------------------------------------------------
-// Stop tests
-// ---------------------------------------------------------------------
-
-func TestStop_NoConversation_FriendlyNoOp(t *testing.T) {
-	fx := newFixture(t)
-	reply, err := fx.svc.Stop(context.Background(), fx.link, "chat-1")
-	require.NoError(t, err)
-	assert.Contains(t, reply, "already off")
-	assert.Equal(t, int32(0), fx.moses.setCalls.Load(), "no platform call when nothing is bound")
-}
-
-func TestStop_HappyPath_DisablesFlag(t *testing.T) {
-	fx := newFixture(t)
-	convID := uuid.New()
-	fx.seedConversation(t, "chat-1", convID, true)
-
-	reply, err := fx.svc.Stop(context.Background(), fx.link, "chat-1")
-	require.NoError(t, err)
-	assert.Contains(t, reply, "Autopilot is OFF")
-	assert.Equal(t, int32(1), fx.moses.setCalls.Load())
-	assert.False(t, fx.moses.lastSetVal, "Stop must disable")
-
-	state := fx.store.getState(fx.link.ID, "chat-1")
-	require.NotNil(t, state)
-	assert.False(t, state.AutopilotEnabled)
-}
-
-func TestStop_Backend404_ClearsLocalMirror(t *testing.T) {
+func TestStop_IsTruthfullyRefused_NoPlatformCall(t *testing.T) {
 	fx := newFixture(t)
 	fx.seedConversation(t, "chat-1", uuid.New(), true)
-	fx.moses.setErr = apiErr(http.StatusNotFound)
-
 	reply, err := fx.svc.Stop(context.Background(), fx.link, "chat-1")
 	require.NoError(t, err)
-	assert.Contains(t, reply, "off")
-
+	assert.Contains(t, reply, "in Moses")
+	assert.Equal(t, int32(0), fx.moses.setCalls.Load())
 	state := fx.store.getState(fx.link.ID, "chat-1")
 	require.NotNil(t, state)
-	assert.False(t, state.AutopilotEnabled)
+	assert.True(t, state.AutopilotEnabled, "the mirror is only changed by Status reading the platform")
+}
+
+func TestStatus_NeverSuggestsAStartCommandThatDoesNotWork(t *testing.T) {
+	fx := newFixture(t)
+	reply, err := fx.svc.Status(context.Background(), fx.link, "chat-1")
+	require.NoError(t, err)
+	assert.NotContains(t, reply, "/autopilot start")
+	assert.Contains(t, reply, "in Moses")
 }
 
 // ---------------------------------------------------------------------

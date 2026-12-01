@@ -1,60 +1,151 @@
 {
   "name": "moses-chat-bot",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "Chat Bot Bridge",
-  "description": "Bridge Moses Manager to mobile chat (Telegram, Discord, Slack)...",
+  "description": "Bridge Moses Manager to Telegram: link your Moses account to a chat with a key you create in Moses, then talk to Moses Manager from your phone. Admin-only bot setup; Discord and Slack are planned.",
   "appType": "hybrid",
   "entrypoint": "index.html",
   "templateApiVersion": "moses-manager.eu/v1",
-  "embedding": { "framing": "moses-only" },
-  "displayLocations": ["apps"],
+  "embedding": {
+    "framing": "moses-only"
+  },
+  "displayLocations": [
+    "apps"
+  ],
   "permissions": [],
-  "skills": ["skills/bot-architecture.md"],
+  "skills": [
+    "skills/bot-architecture.md"
+  ],
   "apiEndpoints": {
     "basePath": "/api/v1",
     "healthPath": "/health",
     "specPath": "/api/openapi.json"
   },
   "autoRegisterTool": true,
-  "appData": { "enabled": false },
-  "helm": { "chartPath": "helm" },
+  "appData": {
+    "enabled": false
+  },
+  "helm": {
+    "chartPath": "helm"
+  },
   "docker": {
     "files": [
-      { "name": "frontend", "dockerfile": "frontend/Dockerfile", "context": "frontend" },
-      { "name": "backend",  "dockerfile": "backend/Dockerfile",  "context": "backend"  }
+      {
+        "name": "frontend",
+        "dockerfile": "frontend/Dockerfile",
+        "context": "frontend"
+      },
+      {
+        "name": "backend",
+        "dockerfile": "backend/Dockerfile",
+        "context": "backend"
+      }
     ]
   },
   "services": {
     "frontend": {
       "port": 8080,
-      "healthCheck": { "enabled": true, "path": "/health" },
-      "ingress": { "enabled": true },
-      "resources": { "cpu": { "request": "50m", "limit": "200m" }, "memory": { "request": "64Mi", "limit": "256Mi" } }
+      "healthCheck": {
+        "enabled": true,
+        "path": "/health"
+      },
+      "ingress": {
+        "enabled": true
+      },
+      "resources": {
+        "cpu": {
+          "request": "50m",
+          "limit": "200m"
+        },
+        "memory": {
+          "request": "64Mi",
+          "limit": "256Mi"
+        }
+      }
     },
     "backend": {
       "port": 8080,
-      "healthCheck": { "enabled": true, "path": "/health" },
-      "resources": { "cpu": { "request": "100m", "limit": "500m" }, "memory": { "request": "128Mi", "limit": "512Mi" } }
+      "healthCheck": {
+        "enabled": true,
+        "path": "/health"
+      },
+      "resources": {
+        "cpu": {
+          "request": "100m",
+          "limit": "500m"
+        },
+        "memory": {
+          "request": "128Mi",
+          "limit": "512Mi"
+        }
+      }
     }
   },
-  "dependencies": { "services": ["postgresql"] },
+  "dependencies": {
+    "services": [
+      "postgresql"
+    ],
+    "bundledServices": [
+      "postgresql"
+    ]
+  },
   "integrations": {
     "required": [
       {
         "type": "moses-platform",
         "key": "default",
-        "scopes": ["users:read", "users:list", "tenant:read"],
-        "envMapping": { "apiKey": "MOSES_PLATFORM_API_KEY", "apiUrl": "MOSES_PLATFORM_API_URL" }
+        "scopes": [
+          "tenant:read"
+        ],
+        "envMapping": {
+          "apiKey": "MOSES_PLATFORM_API_KEY",
+          "apiUrl": "MOSES_PLATFORM_API_URL"
+        }
       }
     ]
   },
   "validation": {
     "enabled": true,
     "commands": [
-      { "name": "backend-vet",  "run": "cd backend && go vet ./...",  "required": true },
-      { "name": "backend-test", "run": "cd backend && go test ./...", "required": true },
-      { "name": "frontend-lint","run": "cd frontend && npm install --include=dev --ignore-scripts && npm run lint", "required": true },
-      { "name": "frontend-test","run": "cd frontend && npm test -- --run", "required": true }
+      {
+        "name": "backend-vet",
+        "run": "cd backend && go vet ./...",
+        "required": true
+      },
+      {
+        "name": "backend-test",
+        "run": "cd backend && go test ./...",
+        "required": true
+      },
+      {
+        "name": "frontend-lint",
+        "run": "cd frontend && npm ci --ignore-scripts && npm run lint",
+        "required": true
+      },
+      {
+        "name": "frontend-test",
+        "run": "cd frontend && NODE_ENV=test npm test",
+        "required": true
+      }
     ]
+  },
+  "access": {
+    "mode": "tenant",
+    "roles": [
+      "admin"
+    ]
+  },
+  "maintenance": {
+    "renovate": {
+      "enabled": true,
+      "schedule": "0 4 * * 1",
+      "context": "Telegram bridge: Go backend (pgx, testcontainers), React frontend (Vite, Tailwind), PostgreSQL 16 image, nginx and alpine base images. Keep the postgres image on 16: a persisted data directory cannot be opened by another major version."
+    },
+    "logMonitor": {
+      "enabled": true,
+      "lookbackMinutes": 15,
+      "minErrorCount": 5,
+      "context": "Chat relay plumbing: Telegram API errors, platform 401/503 answers (revoked or expired keys, restarts), database and migration errors, retention sweep failures."
+    }
   }
 }

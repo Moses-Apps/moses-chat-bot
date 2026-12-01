@@ -1,12 +1,20 @@
-// Package linker implements the user-facing /link handshake: code mint,
-// poll, completion (from inbound provider command), and unlink.
+// Package linker implements the link handshake between a Moses person and a
+// chat-provider account.
 //
-// SPEC §4 — the frontend mints the user's platform API key directly via
-// its same-origin Moses cookie; the plaintext is forwarded to the bot
-// ONCE through POST /api/v1/links/codes, immediately encrypted under
-// the per-tenant envelope, and held in pending_links with a 60s TTL.
-// The Telegram /link handler in T-RELAY-1 calls CompleteLink to copy
-// the encrypted blob into chat_relay_links and consume the pending row.
+// The person creates a code in the bot's UI. The bot has verified the pasted
+// key is THEIRS (key owner == the gateway-identified viewer), stores it
+// encrypted with the Moses account and workspace names, and shows a short code.
+// A provider account CLAIMS the code with /link; nothing is bound yet. The link
+// becomes active only when BOTH sides have confirmed:
+//
+//   - the provider account, after being told whose Moses account and workspace
+//     it is about to join ("Reply YES"), and
+//   - the Moses user who created the code, after seeing which provider account
+//     claimed it.
+//
+// That closes the login-CSRF where an attacker mints a code in their own Moses
+// and asks a victim to send it: the victim is shown the attacker's account, and
+// the attacker alone cannot finish without the victim's own "yes".
 package linker
 
 import (
@@ -22,15 +30,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 
 	"moses-chat-bot/backend/internal/db"
-	"moses-chat-bot/backend/internal/mosesclient"
 	"moses-chat-bot/backend/internal/service/crypto"
 )
 
-// Sentinel errors. Callers (HTTP handlers, provider webhook) match these
-// with errors.Is to render the right user-facing message.
+// Sentinel errors. Callers match these with errors.Is.
 var (
 	ErrInvalidCode      = errors.New("linker: invalid code")
 	ErrExpired          = errors.New("linker: code expired")
@@ -39,223 +44,229 @@ var (
 	ErrAlreadyLinked    = errors.New("linker: provider user already has an active link")
 	ErrLinkNotFound     = errors.New("linker: link not found")
 	ErrEmptyAPIKey      = errors.New("linker: api key required")
+	ErrOwnerMismatch    = errors.New("linker: the key does not belong to the person creating the code")
+	ErrNotClaimed       = errors.New("linker: no chat account has claimed this code yet")
+	ErrNothingToConfirm = errors.New("linker: nothing to confirm")
 )
 
-// Default knobs. The HTTP handler may override expiresIn per request,
-// clamped to ttlMax to prevent a malicious caller from issuing very
-// long-lived pending codes.
 const (
 	defaultCodeTTL = 60 * time.Second
 	ttlMax         = 5 * time.Minute
-	cleanupTick    = 30 * time.Second
+	// confirmWindow is how long both sides have to confirm after a claim.
+	confirmWindow = 5 * time.Minute
+	cleanupTick   = 30 * time.Second
 
-	// Brute-force defense knobs.
 	lockoutThreshold = 3
 	lockoutWindow    = 15 * time.Minute
 	lockoutDuration  = 15 * time.Minute
 )
 
+// Store is the persistence the linker needs; *db.Store satisfies it and tests
+// use an in-memory fake, so the ownership rules are testable without a database.
+type Store interface {
+	CreatePendingLink(ctx context.Context, p db.NewPendingLink) error
+	GetPendingLinkByCode(ctx context.Context, tenantID uuid.UUID, code string) (*db.PendingLink, error)
+	GetPendingLinkByCodeAnyTenant(ctx context.Context, code string) (*db.PendingLink, error)
+	GetPendingLinkByClaimant(ctx context.Context, provider, providerUserID string) (*db.PendingLink, error)
+	ClaimPendingLink(ctx context.Context, code, provider, providerUserID, providerName string, confirmUntil time.Time) (bool, error)
+	MarkPendingProviderConfirmed(ctx context.Context, code string, now time.Time) (bool, error)
+	MarkPendingMosesConfirmed(ctx context.Context, tenantID, mosesUserID uuid.UUID, code string, now time.Time) (bool, error)
+	DeletePendingLink(ctx context.Context, tenantID uuid.UUID, code string) error
+	PromotePendingLink(ctx context.Context, code string) (*db.ChatRelayLink, error)
+	CleanupExpiredPendingLinks(ctx context.Context, now time.Time) (int64, error)
+	GetActiveLinkByProviderUser(ctx context.Context, provider, providerUserID string) (*db.ChatRelayLink, error)
+	ListActiveLinksByMosesUser(ctx context.Context, tenantID, mosesUserID uuid.UUID) ([]db.ChatRelayLink, error)
+	DeactivateLink(ctx context.Context, tenantID uuid.UUID, id uuid.UUID, reason string) error
+}
+
+var _ Store = (*db.Store)(nil)
+
 // Linker holds the dependencies required for the linking flow.
 type Linker struct {
-	store    *db.Store
+	store    Store
 	envelope *crypto.Envelope
-	moses    *mosesclient.Client
+
+	// Now is the clock (tests inject one).
+	Now func() time.Time
 
 	lockout *lockoutTable
 	known   *knownTable
 }
 
-// New constructs a Linker. moses may be nil in tests that exercise the
-// linking flow without exercising platform revocation; the Unlink path
-// then degrades to deactivation-only.
-func New(store *db.Store, envelope *crypto.Envelope, moses *mosesclient.Client) *Linker {
+// New constructs a Linker.
+func New(store Store, envelope *crypto.Envelope) *Linker {
 	return &Linker{
 		store:    store,
 		envelope: envelope,
-		moses:    moses,
+		Now:      time.Now,
 		lockout:  newLockoutTable(),
 		known:    newKnownTable(),
 	}
 }
 
-// RegisterKnown marks (provider, providerUserID) as having sent /start at
-// least once. /link requires this gate so a stranger who guesses a code
-// can't link before the legitimate Telegram user does (mild defense in
-// depth — the 6-hex code space + lockout already make blind guessing
-// impractical).
-//
-// NOTE: in-memory only. A bot restart clears the table and the user is
-// asked to send /start again — a one-message inconvenience that avoids
-// the operational burden of persisting per-provider-user state for
-// what amounts to a courtesy check.
+// RegisterKnown records that a provider user has sent /start, a prerequisite for /link.
 func (l *Linker) RegisterKnown(provider, providerUserID string) {
 	l.known.set(provider, providerUserID)
 }
 
-// IsKnown reports whether RegisterKnown has been called for this user
-// since process start.
+// IsKnown reports whether the provider user has sent /start in this process.
 func (l *Linker) IsKnown(provider, providerUserID string) bool {
 	return l.known.has(provider, providerUserID)
 }
 
-// CreateCode mints a fresh 6-hex pending_links row encrypting plaintextAPIKey
-// under the per-tenant envelope. Returns the user-facing code + the wall-clock
-// expiry the frontend will render as a countdown.
-//
-// Tenant + user IDs are caller-supplied (they come from the same-origin
-// session middleware), so this method does not consult the platform.
-func (l *Linker) CreateCode(
-	ctx context.Context,
-	tenantID uuid.UUID,
-	mosesUserID uuid.UUID,
-	plaintextAPIKey string,
-	apiKeyIDHint *uuid.UUID,
-	expiresIn time.Duration,
-) (string, time.Time, error) {
-	if plaintextAPIKey == "" {
+// NewCode is one code to mint.
+type NewCode struct {
+	TenantID uuid.UUID
+	// UserID is the viewer the gateway identified; OwnerID is whose key the bot
+	// verified the pasted key is. They must be equal.
+	UserID        uuid.UUID
+	OwnerID       uuid.UUID
+	OwnerName     string
+	WorkspaceName string
+	APIKey        string
+	Hint          *uuid.UUID
+	ExpiresIn     time.Duration
+}
+
+// CreateCode stores the key encrypted with the account names and returns a code.
+func (l *Linker) CreateCode(ctx context.Context, n NewCode) (string, time.Time, error) {
+	if n.APIKey == "" {
 		return "", time.Time{}, ErrEmptyAPIKey
 	}
+	if n.OwnerID == uuid.Nil || n.OwnerID != n.UserID {
+		return "", time.Time{}, ErrOwnerMismatch
+	}
+	expiresIn := n.ExpiresIn
 	if expiresIn <= 0 {
 		expiresIn = defaultCodeTTL
 	}
 	if expiresIn > ttlMax {
 		expiresIn = ttlMax
 	}
-
 	code, err := generateCode()
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("linker: generate code: %w", err)
 	}
-
-	ciphertext, keyID, err := l.envelope.Encrypt(tenantID, []byte(plaintextAPIKey))
+	ciphertext, keyID, err := l.envelope.Encrypt(n.TenantID, []byte(n.APIKey))
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("linker: encrypt: %w", err)
 	}
-
-	expiresAt := time.Now().Add(expiresIn)
-	if err := l.store.CreatePendingLink(ctx, tenantID, mosesUserID, code, ciphertext, keyID, apiKeyIDHint, expiresAt); err != nil {
+	expiresAt := l.Now().Add(expiresIn)
+	if err := l.store.CreatePendingLink(ctx, db.NewPendingLink{
+		TenantID: n.TenantID, MosesUserID: n.UserID, Code: code,
+		EncryptedAPIKey: ciphertext, EncryptionKeyID: keyID, APIKeyIDHint: n.Hint,
+		ExpiresAt: expiresAt, KeyOwnerID: n.OwnerID, MosesUserName: n.OwnerName, WorkspaceName: n.WorkspaceName,
+	}); err != nil {
 		return "", time.Time{}, fmt.Errorf("linker: store pending: %w", err)
 	}
 	return code, expiresAt, nil
 }
 
-// PollStatus is the discriminated union returned by PollCode.
+// PollStatus is what the Moses UI is told about a code.
 type PollStatus string
 
 const (
-	StatusPending   PollStatus = "pending"
+	StatusPending   PollStatus = "pending" // not claimed yet
+	StatusClaimed   PollStatus = "claimed" // a chat account claimed it; the Moses user must confirm
+	StatusWaiting   PollStatus = "waiting" // Moses confirmed; waiting for the chat account's yes
 	StatusCompleted PollStatus = "completed"
 	StatusExpired   PollStatus = "expired"
 	StatusUnknown   PollStatus = "unknown"
 )
 
-// PollCode reports the current state of a code for the caller. The state
-// machine: pending row exists & not expired → pending; pending row gone
-// AND a chat_relay_link exists for (tenant, user) created since this
-// code was minted → completed; pending row exists but past expires_at
-// → expired; nothing matches → unknown.
-//
-// Completion correlation is best-effort: we surface the most recently
-// created active link for (tenant, user) on the assumption the user has
-// just one link-attempt in flight. PollCode is purely informational —
-// the authoritative state transition happens in CompleteLink, not here.
-func (l *Linker) PollCode(
-	ctx context.Context,
-	tenantID uuid.UUID,
-	mosesUserID uuid.UUID,
-	code string,
-) (PollStatus, *uuid.UUID, error) {
+// Claim is the chat account that claimed a code, shown to the code's owner.
+type Claim struct {
+	Provider       string
+	ProviderUserID string
+	ProviderName   string
+}
+
+// PollResult is the answer to a poll.
+type PollResult struct {
+	Status PollStatus
+	LinkID *uuid.UUID
+	Claim  *Claim
+}
+
+// Poll reports a code's state to the Moses user who created it (and to nobody else).
+func (l *Linker) Poll(ctx context.Context, tenantID, mosesUserID uuid.UUID, code string) (PollResult, error) {
 	if !isValidCode(code) {
-		return StatusUnknown, nil, nil
+		return PollResult{Status: StatusUnknown}, nil
 	}
 	pl, err := l.store.GetPendingLinkByCode(ctx, tenantID, code)
 	if err != nil && !db.IsNoRows(err) {
-		return "", nil, fmt.Errorf("linker: poll: %w", err)
+		return PollResult{}, fmt.Errorf("linker: poll: %w", err)
 	}
 	if err == nil {
 		if pl.MosesUserID != mosesUserID {
-			return StatusUnknown, nil, nil
+			return PollResult{Status: StatusUnknown}, nil
 		}
-		if time.Now().After(pl.ExpiresAt) {
-			return StatusExpired, nil, nil
+		if l.Now().After(pl.ExpiresAt) {
+			return PollResult{Status: StatusExpired}, nil
 		}
-		return StatusPending, nil, nil
+		res := PollResult{Status: StatusPending}
+		if pl.ClaimedProviderUserID != nil {
+			res.Claim = &Claim{
+				Provider:       deref(pl.ClaimedProvider),
+				ProviderUserID: *pl.ClaimedProviderUserID,
+				ProviderName:   deref(pl.ClaimedProviderName),
+			}
+			res.Status = StatusClaimed
+			if pl.MosesConfirmedAt != nil {
+				res.Status = StatusWaiting
+			}
+		}
+		return res, nil
 	}
 
-	// No pending row — has the user completed this link?
 	links, err := l.store.ListActiveLinksByMosesUser(ctx, tenantID, mosesUserID)
 	if err != nil {
-		return "", nil, fmt.Errorf("linker: list user links: %w", err)
+		return PollResult{}, fmt.Errorf("linker: list user links: %w", err)
 	}
 	if len(links) > 0 {
-		// Heuristic: surface the most recently created link.
 		id := links[0].ID
-		return StatusCompleted, &id, nil
+		return PollResult{Status: StatusCompleted, LinkID: &id}, nil
 	}
-	return StatusUnknown, nil, nil
+	return PollResult{Status: StatusUnknown}, nil
 }
 
-// CompleteLink finalises a /link handshake from the provider side. Called
-// only by the Telegram (and future Discord/Slack) webhook handler after
-// it has decoded the /link <code> command. Validates:
-//   - the provider user is known (sent /start)
-//   - the provider user is not in lockout
-//   - the code matches a non-expired pending row
-//   - that provider_user_id is not already actively linked
-//
-// On success, copies the encrypted_api_key + tenant + user into a new
-// chat_relay_links row inside a transaction and deletes the pending row.
-// Resets lockout state for the user.
-func (l *Linker) CompleteLink(
-	ctx context.Context,
-	code string,
-	provider string,
-	providerUserID string,
-) (*db.ChatRelayLink, error) {
+// ClaimCode is the provider side of /link <code>. It binds NOTHING: it records
+// the claim, locks the code to this account, opens a 5 minute confirmation
+// window and returns the code's Moses account and workspace names so the chat
+// reply can show them before asking for "yes".
+func (l *Linker) ClaimCode(ctx context.Context, code, provider, providerUserID, providerName string) (*db.PendingLink, error) {
 	provider = strings.TrimSpace(provider)
 	providerUserID = strings.TrimSpace(providerUserID)
 	if provider == "" || providerUserID == "" {
 		return nil, ErrInvalidCode
 	}
-
+	now := l.Now()
 	if !l.IsKnown(provider, providerUserID) {
 		return nil, ErrUnknownUser
 	}
-	if l.lockout.isLocked(provider, providerUserID, time.Now()) {
+	if l.lockout.isLocked(provider, providerUserID, now) {
 		return nil, ErrLockedOut
 	}
 	if !isValidCode(code) {
-		l.lockout.recordFailure(provider, providerUserID, time.Now())
+		l.lockout.recordFailure(provider, providerUserID, now)
 		return nil, ErrInvalidCode
 	}
-
 	pl, err := l.store.GetPendingLinkByCodeAnyTenant(ctx, code)
 	if err != nil {
 		if db.IsNoRows(err) {
-			l.lockout.recordFailure(provider, providerUserID, time.Now())
+			l.lockout.recordFailure(provider, providerUserID, now)
 			return nil, ErrInvalidCode
 		}
 		return nil, fmt.Errorf("linker: lookup code: %w", err)
 	}
-
-	// Constant-time confirm the code we just fetched matches the input,
-	// even though we used it as the lookup key. Defense-in-depth against
-	// any future change to the store layer that might fuzz comparisons.
 	if subtle.ConstantTimeCompare([]byte(pl.Code), []byte(code)) != 1 {
-		l.lockout.recordFailure(provider, providerUserID, time.Now())
+		l.lockout.recordFailure(provider, providerUserID, now)
 		return nil, ErrInvalidCode
 	}
-
-	if time.Now().After(pl.ExpiresAt) {
-		// Past TTL: surface as expired and clean up. Don't count toward
-		// lockout — the code WAS the user's, they just took too long.
+	if now.After(pl.ExpiresAt) {
 		_ = l.store.DeletePendingLink(ctx, pl.TenantID, pl.Code)
 		return nil, ErrExpired
 	}
-
-	// Already-linked check: the partial-unique index will also catch this
-	// at INSERT time, but doing the check up-front gives us a clean typed
-	// error to return.
 	existing, err := l.store.GetActiveLinkByProviderUser(ctx, provider, providerUserID)
 	if err != nil && !db.IsNoRows(err) {
 		return nil, fmt.Errorf("linker: check existing link: %w", err)
@@ -263,70 +274,167 @@ func (l *Linker) CompleteLink(
 	if existing != nil {
 		return nil, ErrAlreadyLinked
 	}
-
-	var link *db.ChatRelayLink
-	err = pgx.BeginFunc(ctx, l.store.Pool(), func(tx pgx.Tx) error {
-		const insertSQL = `
-			INSERT INTO chat_relay_links
-				(moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id, api_key_id_hint)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-			RETURNING id, moses_user_id, tenant_id, provider, provider_user_id, encrypted_api_key, encryption_key_id,
-			          api_key_id_hint, is_active, last_used_at, created_at, deactivated_at, deactivation_reason
-		`
-		rows, err := tx.Query(ctx, insertSQL,
-			pl.MosesUserID, pl.TenantID, provider, providerUserID,
-			pl.EncryptedAPIKey, pl.EncryptionKeyID, pl.APIKeyIDHint,
-		)
-		if err != nil {
-			return fmt.Errorf("insert link: %w", err)
-		}
-		defer rows.Close()
-		newLink, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[db.ChatRelayLink])
-		if err != nil {
-			return fmt.Errorf("collect link: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM pending_links WHERE code = $1`, pl.Code); err != nil {
-			return fmt.Errorf("delete pending: %w", err)
-		}
-		link = &newLink
-		return nil
-	})
+	ok, err := l.store.ClaimPendingLink(ctx, code, provider, providerUserID, providerName, now.Add(confirmWindow))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("linker: claim: %w", err)
 	}
-
+	if !ok {
+		// Already claimed by another account: indistinguishable from a bad code.
+		l.lockout.recordFailure(provider, providerUserID, now)
+		return nil, ErrInvalidCode
+	}
 	l.lockout.clear(provider, providerUserID)
-	return link, nil
+	claimed, err := l.store.GetPendingLinkByCodeAnyTenant(ctx, code)
+	if err != nil {
+		return nil, fmt.Errorf("linker: reload claim: %w", err)
+	}
+	return claimed, nil
 }
 
-// Unlink soft-deactivates the link and best-effort revokes the underlying
-// platform API key. A platform revoke failure does not block deactivation
-// — the bot's own state is the source of truth for the relay; the API
-// key may already have been revoked by the user from the platform UI,
-// in which case 404 is the success case (mosesclient.RevokeAPIKey
-// already collapses 404 to nil).
+// Waiting says which side a confirmation is still waiting for.
+type Waiting string
+
+const (
+	WaitingForMoses    Waiting = "moses"
+	WaitingForProvider Waiting = "provider"
+)
+
+// ConfirmOutcome is the result of one side confirming.
+type ConfirmOutcome struct {
+	// Linked is set when both sides have confirmed and the link is active.
+	Linked *db.ChatRelayLink
+	// Waiting is set otherwise.
+	Waiting Waiting
+	// Pending is the code's record (names for the reply).
+	Pending *db.PendingLink
+}
+
+// ConfirmFromProvider is the chat account's own "yes". It only counts for the
+// account that claimed a code, inside the confirmation window.
+func (l *Linker) ConfirmFromProvider(ctx context.Context, provider, providerUserID string) (ConfirmOutcome, error) {
+	pl, err := l.store.GetPendingLinkByClaimant(ctx, provider, providerUserID)
+	if err != nil {
+		if db.IsNoRows(err) {
+			return ConfirmOutcome{}, ErrNothingToConfirm
+		}
+		return ConfirmOutcome{}, fmt.Errorf("linker: find claim: %w", err)
+	}
+	now := l.Now()
+	if now.After(pl.ExpiresAt) {
+		_ = l.store.DeletePendingLink(ctx, pl.TenantID, pl.Code)
+		return ConfirmOutcome{}, ErrExpired
+	}
+	ok, err := l.store.MarkPendingProviderConfirmed(ctx, pl.Code, now)
+	if err != nil {
+		return ConfirmOutcome{}, fmt.Errorf("linker: confirm: %w", err)
+	}
+	if !ok {
+		return ConfirmOutcome{}, ErrNothingToConfirm
+	}
+	return l.finish(ctx, pl.Code, pl)
+}
+
+// ConfirmFromMoses is the code owner's confirmation in Moses. It only counts for
+// the Moses user the code was created for, after a chat account claimed it.
+func (l *Linker) ConfirmFromMoses(ctx context.Context, tenantID, mosesUserID uuid.UUID, code string) (ConfirmOutcome, error) {
+	if !isValidCode(code) {
+		return ConfirmOutcome{}, ErrInvalidCode
+	}
+	pl, err := l.store.GetPendingLinkByCode(ctx, tenantID, code)
+	if err != nil {
+		if db.IsNoRows(err) {
+			return ConfirmOutcome{}, ErrInvalidCode
+		}
+		return ConfirmOutcome{}, fmt.Errorf("linker: find code: %w", err)
+	}
+	if pl.MosesUserID != mosesUserID {
+		return ConfirmOutcome{}, ErrInvalidCode
+	}
+	if pl.ClaimedProviderUserID == nil {
+		return ConfirmOutcome{}, ErrNotClaimed
+	}
+	now := l.Now()
+	if now.After(pl.ExpiresAt) {
+		_ = l.store.DeletePendingLink(ctx, tenantID, code)
+		return ConfirmOutcome{}, ErrExpired
+	}
+	ok, err := l.store.MarkPendingMosesConfirmed(ctx, tenantID, mosesUserID, code, now)
+	if err != nil {
+		return ConfirmOutcome{}, fmt.Errorf("linker: confirm: %w", err)
+	}
+	if !ok {
+		return ConfirmOutcome{}, ErrInvalidCode
+	}
+	return l.finish(ctx, code, pl)
+}
+
+// DiscardClaim is the chat account's own "no" (or a cancelled claim): the code and
+// its claim are deleted, so neither side can complete it.
+func (l *Linker) DiscardClaim(ctx context.Context, provider, providerUserID string) error {
+	pl, err := l.store.GetPendingLinkByClaimant(ctx, provider, providerUserID)
+	if err != nil {
+		if db.IsNoRows(err) {
+			return ErrNothingToConfirm
+		}
+		return fmt.Errorf("linker: find claim: %w", err)
+	}
+	return l.store.DeletePendingLink(ctx, pl.TenantID, pl.Code)
+}
+
+// RejectFromMoses drops a claimed (or unclaimed) code: "that is not me".
+func (l *Linker) RejectFromMoses(ctx context.Context, tenantID, mosesUserID uuid.UUID, code string) error {
+	pl, err := l.store.GetPendingLinkByCode(ctx, tenantID, code)
+	if err != nil {
+		if db.IsNoRows(err) {
+			return ErrInvalidCode
+		}
+		return fmt.Errorf("linker: find code: %w", err)
+	}
+	if pl.MosesUserID != mosesUserID {
+		return ErrInvalidCode
+	}
+	return l.store.DeletePendingLink(ctx, tenantID, code)
+}
+
+// finish activates the link when both sides confirmed; otherwise says who is awaited.
+func (l *Linker) finish(ctx context.Context, code string, before *db.PendingLink) (ConfirmOutcome, error) {
+	link, err := l.store.PromotePendingLink(ctx, code)
+	if err == nil {
+		l.lockout.clear(deref(before.ClaimedProvider), deref(before.ClaimedProviderUserID))
+		return ConfirmOutcome{Linked: link, Pending: before}, nil
+	}
+	if !errors.Is(err, db.ErrNotConfirmed) {
+		return ConfirmOutcome{}, fmt.Errorf("linker: promote: %w", err)
+	}
+	cur, gerr := l.store.GetPendingLinkByCodeAnyTenant(ctx, code)
+	if gerr != nil {
+		return ConfirmOutcome{}, fmt.Errorf("linker: reload: %w", gerr)
+	}
+	out := ConfirmOutcome{Pending: cur, Waiting: WaitingForMoses}
+	if cur.MosesConfirmedAt != nil {
+		out.Waiting = WaitingForProvider
+	}
+	return out, nil
+}
+
+// Unlink deactivates the link and wipes the stored key. The platform key itself
+// is NOT revoked here: only a signed-in person can revoke it (Moses, Settings,
+// API keys), and the bot never holds the key's id.
 func (l *Linker) Unlink(ctx context.Context, tenantID uuid.UUID, mosesUserID uuid.UUID, linkID uuid.UUID) error {
 	if linkID == uuid.Nil {
 		return ErrLinkNotFound
 	}
-	link, err := l.findOwnedLink(ctx, tenantID, mosesUserID, linkID)
-	if err != nil {
+	if _, err := l.findOwnedLink(ctx, tenantID, mosesUserID, linkID); err != nil {
 		return err
 	}
 	if err := l.store.DeactivateLink(ctx, tenantID, linkID, "user_unlink"); err != nil {
 		return fmt.Errorf("linker: deactivate: %w", err)
 	}
-	if link.APIKeyIDHint != nil && l.moses != nil {
-		if err := l.moses.RevokeAPIKey(ctx, *link.APIKeyIDHint); err != nil {
-			log.Printf("linker: best-effort key revoke failed for link %s: %v", linkID, err)
-		}
-	}
 	return nil
 }
 
 // findOwnedLink confirms (linkID) belongs to (tenantID, mosesUserID) before
-// any privileged op; surfaces ErrLinkNotFound to avoid leaking existence
-// of links in other tenants.
+// any privileged op; ErrLinkNotFound hides other people's links.
 func (l *Linker) findOwnedLink(ctx context.Context, tenantID, mosesUserID, linkID uuid.UUID) (*db.ChatRelayLink, error) {
 	links, err := l.store.ListActiveLinksByMosesUser(ctx, tenantID, mosesUserID)
 	if err != nil {
@@ -340,10 +448,7 @@ func (l *Linker) findOwnedLink(ctx context.Context, tenantID, mosesUserID, linkI
 	return nil, ErrLinkNotFound
 }
 
-// StartCleanupSweeper kicks off the background goroutine that purges
-// pending_links rows past their TTL every cleanupTick. Stops when ctx is
-// cancelled. Idempotent on shutdown — a SIGTERM cancels ctx and the
-// goroutine returns on its next loop iteration.
+// StartCleanupSweeper purges pending_links past their deadline every cleanupTick.
 func (l *Linker) StartCleanupSweeper(ctx context.Context) {
 	go func() {
 		t := time.NewTicker(cleanupTick)
@@ -353,7 +458,7 @@ func (l *Linker) StartCleanupSweeper(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if n, err := l.store.CleanupExpiredPendingLinks(ctx, time.Now()); err != nil {
+				if n, err := l.store.CleanupExpiredPendingLinks(ctx, l.Now()); err != nil {
 					log.Printf("linker: cleanup sweep failed: %v", err)
 				} else if n > 0 {
 					log.Printf("linker: cleaned %d expired pending link(s)", n)
@@ -363,15 +468,18 @@ func (l *Linker) StartCleanupSweeper(ctx context.Context) {
 	}()
 }
 
-// SweepOnce runs a single cleanup pass synchronously. Exposed for tests
-// and for the once-at-startup warm-up.
+// SweepOnce runs one cleanup pass (tests).
 func (l *Linker) SweepOnce(ctx context.Context) (int64, error) {
-	return l.store.CleanupExpiredPendingLinks(ctx, time.Now())
+	return l.store.CleanupExpiredPendingLinks(ctx, l.Now())
 }
 
-// generateCode returns a fresh 6-hex code drawn from crypto/rand. 24 bits
-// of entropy (~16.8M possibilities) combined with 60s TTL + 3-strikes
-// lockout makes guessing impractical.
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
 func generateCode() (string, error) {
 	var b [3]byte
 	if _, err := rand.Read(b[:]); err != nil {

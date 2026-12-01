@@ -31,8 +31,8 @@ repos:
         files: ^frontend/src/.*\.(ts|tsx)$
         pass_filenames: false
 
-      - id: eslint
-        name: eslint (frontend)
+      - id: typecheck
+        name: typecheck (frontend, tsc)
         entry: bash -c 'cd frontend && npm run lint'
         language: system
         files: ^frontend/src/.*\.(ts|tsx)$
